@@ -1,0 +1,126 @@
+# claude-jira-worker v3 (Windows/PowerShell) — multi-repo + live output w konsoli
+# Pobiera 1 ticket `claude-todo` z Jiry, wybiera repo po labelu `repo-*`, implementuje headlessowo
+# i streamuje przebieg (tool cally, teksty) na zywo do terminala. Surowe eventy: logs\run-*.jsonl
+# Wymagania: claude CLI, gh CLI (zalogowany), Git for Windows.
+
+$WorkerDir = Join-Path $HOME ".claude-worker"
+$LogDir    = Join-Path $WorkerDir "logs"
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+$RepoMap = @{
+    "repo-api"    = "E:\dev\CreativeCookies\CreativeCookies.VideoHosting"
+    "repo-client" = "E:\dev\CreativeCookies\CreativeCookies.VideoHosting.ClientApp"
+}
+$DefaultRepoLabel = "repo-api"
+
+function Trunc([string]$s, [int]$n = 160) {
+    if (-not $s) { return "" }
+    $s = $s -replace "\s+", " "
+    if ($s.Length -le $n) { return $s } else { return $s.Substring(0, $n) + "..." }
+}
+
+$mutex = New-Object System.Threading.Mutex($false, "ClaudeJiraWorker")
+if (-not $mutex.WaitOne(0)) { Write-Host "[worker] inny run w toku, wychodze"; exit 0 }
+
+try {
+    . (Join-Path $WorkerDir "env.ps1")
+
+    $pair = "{0}:{1}" -f $env:JIRA_EMAIL, $env:JIRA_TOKEN
+    $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
+    $jql  = [uri]::EscapeDataString('project = KAN AND labels = claude-todo AND status = Backlog ORDER BY priority DESC, created ASC')
+    $uri  = "https://myhub-byoc-saas.atlassian.net/rest/api/3/search/jql?jql=$jql&maxResults=1&fields=key,labels,summary"
+    try {
+        $resp = Invoke-RestMethod -Uri $uri -Headers @{ Authorization = "Basic $auth" }
+    } catch {
+        Write-Host "[worker] JIRA_PRECHECK_FAILED: $($_.Exception.Message)" -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) JIRA_PRECHECK_FAILED: $($_.Exception.Message)"
+        exit 1
+    }
+    if (-not $resp.issues -or $resp.issues.Count -eq 0) { Write-Host "[worker] kolejka pusta"; exit 0 }
+
+    $issue     = $resp.issues[0]
+    $issueKey  = $issue.key
+    $repoLabel = ($issue.fields.labels | Where-Object { $_ -like "repo-*" } | Select-Object -First 1)
+    if (-not $repoLabel) { $repoLabel = $DefaultRepoLabel }
+    $repoPath  = $RepoMap[$repoLabel]
+    if (-not $repoPath -or -not (Test-Path (Join-Path $repoPath ".git"))) {
+        Write-Host "[worker] $issueKey SKIPPED: label '$repoLabel', brak klona '$repoPath'" -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED: unknown repo label '$repoLabel' or missing clone at '$repoPath'"
+        exit 1
+    }
+
+    # darmowy pre-check: brudne drzewo => skip bez odpalania claude (chroni przed petla BLOCKED)
+    $dirty = (git -C $repoPath status --porcelain) | Where-Object { $_ -notmatch 'gource\.ppm|myhub-history\.mp4' }
+    if ($dirty) {
+        Write-Host "[worker] $issueKey SKIPPED: dirty working tree in $repoPath ($(@($dirty).Count) entries) - clean it (commit/stash) and re-enable" -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED dirty tree ($(@($dirty).Count) entries)"
+        exit 1
+    }
+
+    Set-Location $repoPath
+    $stamp   = Get-Date -Format "yyyyMMdd-HHmmss"
+    $jsonl   = Join-Path $LogDir "run-$stamp-$issueKey.jsonl"
+    $errFile = Join-Path $LogDir "run-$stamp-$issueKey.err"
+    $prompt  = (Get-Content (Join-Path $WorkerDir "dispatcher-prompt.md") -Raw) + @"
+
+## This run (set by the dispatcher script)
+Process ONLY issue $issueKey. Skip the JQL search in step 1 — the issue is already selected.
+Repository for this issue: '$repoPath' (your current working directory). All git/build/test/PR work happens in this repository.
+"@
+
+    Write-Host "[worker] $issueKey START repo=$repoLabel ($repoPath)" -ForegroundColor Cyan
+    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey START repo=$repoLabel"
+
+    $finalCost = "?"
+    claude -p $prompt `
+        --permission-mode acceptEdits `
+        --allowedTools "Read,Edit,Write,Glob,Grep,Bash" `
+        --max-turns 150 `
+        --output-format stream-json --verbose `
+        2>> $errFile | ForEach-Object {
+            Add-Content $jsonl $_
+            try { $e = $_ | ConvertFrom-Json } catch { return }
+            switch ($e.type) {
+                'system' {
+                    if ($e.subtype -eq 'init') { Write-Host "[init] model=$($e.model) cwd=$($e.cwd)" -ForegroundColor DarkCyan }
+                }
+                'assistant' {
+                    foreach ($c in $e.message.content) {
+                        if ($c.type -eq 'text' -and $c.text) {
+                            Write-Host (Trunc $c.text 400) -ForegroundColor White
+                        } elseif ($c.type -eq 'tool_use') {
+                            $inp = ""
+                            try { $inp = Trunc (($c.input | ConvertTo-Json -Compress -Depth 4)) 160 } catch {}
+                            Write-Host "[tool] $($c.name) $inp" -ForegroundColor Yellow
+                        }
+                    }
+                }
+                'user' {
+                    foreach ($c in $e.message.content) {
+                        if ($c.type -eq 'tool_result') {
+                            $txt = ""
+                            if ($c.content -is [string]) { $txt = $c.content }
+                            elseif ($c.content) { $txt = ($c.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join " " }
+                            $color = if ($c.is_error) { 'Red' } else { 'DarkGray' }
+                            Write-Host "  -> $(Trunc $txt 200)" -ForegroundColor $color
+                        }
+                    }
+                }
+                'result' {
+                    $finalCost = $e.total_cost_usd
+                    $color = if ($e.subtype -eq 'success') { 'Green' } else { 'Red' }
+                    Write-Host "[result] $($e.subtype) cost=`$$($e.total_cost_usd) turns=$($e.num_turns)" -ForegroundColor $color
+                    if ($e.result) { Write-Host (Trunc $e.result 600) -ForegroundColor $color }
+                }
+            }
+        }
+
+    if ((Test-Path $errFile) -and (Get-Item $errFile).Length -gt 0) {
+        Write-Host "[stderr] --- $errFile ---" -ForegroundColor Red
+        Get-Content $errFile | Select-Object -Last 20 | ForEach-Object { Write-Host $_ -ForegroundColor Red }
+    }
+    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey DONE cost=$finalCost"
+}
+finally {
+    $mutex.ReleaseMutex() | Out-Null
+}
