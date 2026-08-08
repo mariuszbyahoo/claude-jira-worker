@@ -1,9 +1,9 @@
-# claude-jira-worker v8 (Windows/PowerShell) — multi-repo + live output w konsoli
+﻿# claude-jira-worker v8 (Windows/PowerShell) - multi-repo + live output w konsoli
 # Pobiera 1 ticket `claude-todo` z Jiry, wybiera repo po labelu `repo-*`, implementuje headlessowo
 # i streamuje przebieg (tool cally, teksty) na zywo do terminala. Surowe eventy: logs\run-*.jsonl
 # Wymagania: claude CLI, gh CLI (zalogowany), Git for Windows.
 #
-# v8 — OPT-IN milestone-branch flow. A ticket labelled `epic:<name>` is built on the shared
+# v8 - OPT-IN milestone-branch flow. A ticket labelled `epic:<name>` is built on the shared
 # integration branch `epic/<name>` and auto-merged into it (gate: local build+tests green, no red CI),
 # so co-dependent tickets stack without a human merge between them. Tickets WITHOUT `epic:*` keep the
 # unchanged feat->dev + human-merge flow. `no-auto-merge` forces the human path even inside an epic
@@ -23,6 +23,42 @@ function Trunc([string]$s, [int]$n = 160) {
     if (-not $s) { return "" }
     $s = $s -replace "\s+", " "
     if ($s.Length -le $n) { return $s } else { return $s.Substring(0, $n) + "..." }
+}
+
+# Self-eject: an unbuildable ticket must leave the queue after ONE skip, otherwise it is re-selected
+# by every 3-min tick and wedges the whole queue. Removes `claude-todo`, adds `claude-blocked` and
+# leaves a short comment with the reason. Never prints or logs $env:JIRA_TOKEN.
+function Set-TicketBlocked {
+    param(
+        [Parameter(Mandatory = $true)][string]$IssueKey,
+        [Parameter(Mandatory = $true)][string]$Reason
+    )
+    try {
+        $pair    = "{0}:{1}" -f $env:JIRA_EMAIL, $env:JIRA_TOKEN
+        $a       = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
+        $headers = @{ Authorization = "Basic $a" }
+        $base    = "https://myhub-byoc-saas.atlassian.net/rest/api/3/issue/$IssueKey"
+
+        $labelBody = @{
+            update = @{ labels = @( @{ remove = "claude-todo" }, @{ add = "claude-blocked" } ) }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Invoke-RestMethod -Method Put -Uri $base -Headers $headers -ContentType "application/json" -Body $labelBody | Out-Null
+
+        $commentBody = @{
+            body = @{
+                type    = "doc"
+                version = 1
+                content = @( @{ type = "paragraph"; content = @( @{ type = "text"; text = "claude-jira-worker: skipped and un-queued. $Reason" } ) } )
+            }
+        } | ConvertTo-Json -Depth 12 -Compress
+        Invoke-RestMethod -Method Post -Uri "$base/comment" -Headers $headers -ContentType "application/json" -Body $commentBody | Out-Null
+
+        Write-Host "[worker] $IssueKey EJECTED: claude-todo -> claude-blocked ($Reason)" -ForegroundColor Yellow
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $IssueKey BLOCKED: $Reason"
+    } catch {
+        Write-Host "[worker] $IssueKey EJECT_FAILED: $($_.Exception.Message)" -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $IssueKey EJECT_FAILED: $($_.Exception.Message)"
+    }
 }
 
 $mutex = New-Object System.Threading.Mutex($false, "ClaudeJiraWorker")
@@ -59,6 +95,8 @@ try {
     if (-not $repoPath -or -not (Test-Path (Join-Path $repoPath ".git"))) {
         Write-Host "[worker] $issueKey SKIPPED: label '$repoLabel', brak klona '$repoPath'" -ForegroundColor Red
         Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED: unknown repo label '$repoLabel' or missing clone at '$repoPath'"
+        $known = ($RepoMap.Keys | Sort-Object) -join ", "
+        Set-TicketBlocked $issueKey "no RepoMap entry for label '$repoLabel' (worker knows $known) - needs a mapping or a different label"
         exit 1
     }
 
@@ -67,6 +105,7 @@ try {
     if ($dirty) {
         Write-Host "[worker] $issueKey SKIPPED: dirty working tree in $repoPath ($(@($dirty).Count) entries) - clean it (commit/stash) and re-enable" -ForegroundColor Red
         Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED dirty tree ($(@($dirty).Count) entries)"
+        Set-TicketBlocked $issueKey "dirty working tree on the worker machine; a human must clean it"
         exit 1
     }
 
@@ -76,19 +115,19 @@ try {
     $errFile = Join-Path $LogDir "run-$stamp-$issueKey.err"
     if ($epicBranch) {
         $epicNote = @"
-Epic / milestone-branch flow: this issue belongs to epic branch '$epicBranch'. Do NOT use the standard feat->dev flow — follow the "Epic / milestone-branch flow" section of the dispatcher prompt. Base your feature branch on '$epicBranch' (create '$epicBranch' from origin/dev and push it if it does not exist yet), open the PR with base '$epicBranch', and after the local build+tests pass with no red CI, merge it into '$epicBranch'.
+Epic / milestone-branch flow: this issue belongs to epic branch '$epicBranch'. Do NOT use the standard feat->dev flow - follow the "Epic / milestone-branch flow" section of the dispatcher prompt. Base your feature branch on '$epicBranch' (create '$epicBranch' from origin/dev and push it if it does not exist yet), open the PR with base '$epicBranch', and after the local build+tests pass with no red CI, merge it into '$epicBranch'.
 Auto-merge: $autoMerge
-(The line above is the exact gate token. If it reads "Auto-merge: False", do NOT merge — leave the PR open against '$epicBranch' for a human and finish as review/done as usual. If it reads "Auto-merge: True", merge per step 6 of the Epic flow.)
+(The line above is the exact gate token. If it reads "Auto-merge: False", do NOT merge - leave the PR open against '$epicBranch' for a human and finish as review/done as usual. If it reads "Auto-merge: True", merge per step 6 of the Epic flow.)
 Never open a PR into dev/master/main for this issue; the whole epic is promoted to dev in one human-reviewed PR later.
 "@
     } else {
-        $epicNote = "Epic / milestone-branch flow: none. Use the standard flow — feat off origin/dev, PR into dev, a human merges."
+        $epicNote = "Epic / milestone-branch flow: none. Use the standard flow - feat off origin/dev, PR into dev, a human merges."
     }
 
     $prompt  = (Get-Content (Join-Path $WorkerDir "dispatcher-prompt.md") -Raw) + @"
 
 ## This run (set by the dispatcher script)
-Process ONLY issue $issueKey. Skip the JQL search in step 1 — the issue is already selected.
+Process ONLY issue $issueKey. Skip the JQL search in step 1 - the issue is already selected.
 Repository for this issue: '$repoPath' (your current working directory). All git/build/test/PR work happens in this repository.
 $epicNote
 "@
