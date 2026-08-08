@@ -1,7 +1,13 @@
-# claude-jira-worker v3 (Windows/PowerShell) — multi-repo + live output w konsoli
+# claude-jira-worker v8 (Windows/PowerShell) — multi-repo + live output w konsoli
 # Pobiera 1 ticket `claude-todo` z Jiry, wybiera repo po labelu `repo-*`, implementuje headlessowo
 # i streamuje przebieg (tool cally, teksty) na zywo do terminala. Surowe eventy: logs\run-*.jsonl
 # Wymagania: claude CLI, gh CLI (zalogowany), Git for Windows.
+#
+# v8 — OPT-IN milestone-branch flow. A ticket labelled `epic:<name>` is built on the shared
+# integration branch `epic/<name>` and auto-merged into it (gate: local build+tests green, no red CI),
+# so co-dependent tickets stack without a human merge between them. Tickets WITHOUT `epic:*` keep the
+# unchanged feat->dev + human-merge flow. `no-auto-merge` forces the human path even inside an epic
+# (use it for migration-bearing / irreversible tickets). The final epic/<name> -> dev PR is a human's.
 
 $WorkerDir = Join-Path $HOME ".claude-worker"
 $LogDir    = Join-Path $WorkerDir "logs"
@@ -42,6 +48,13 @@ try {
     $issueKey  = $issue.key
     $repoLabel = ($issue.fields.labels | Where-Object { $_ -like "repo-*" } | Select-Object -First 1)
     if (-not $repoLabel) { $repoLabel = $DefaultRepoLabel }
+
+    # v8: opt-in milestone-branch flow. `epic:<name>` -> integration branch `epic/<name>`; the ticket is
+    # auto-merged into it unless `no-auto-merge` is also present (migration/irreversible => human merge).
+    $epicLabel  = ($issue.fields.labels | Where-Object { $_ -like "epic:*" } | Select-Object -First 1)
+    $epicBranch = if ($epicLabel) { "epic/" + $epicLabel.Substring(5) } else { $null }
+    $autoMerge  = [bool]($epicBranch -and -not ($issue.fields.labels -contains "no-auto-merge"))
+
     $repoPath  = $RepoMap[$repoLabel]
     if (-not $repoPath -or -not (Test-Path (Join-Path $repoPath ".git"))) {
         Write-Host "[worker] $issueKey SKIPPED: label '$repoLabel', brak klona '$repoPath'" -ForegroundColor Red
@@ -61,15 +74,28 @@ try {
     $stamp   = Get-Date -Format "yyyyMMdd-HHmmss"
     $jsonl   = Join-Path $LogDir "run-$stamp-$issueKey.jsonl"
     $errFile = Join-Path $LogDir "run-$stamp-$issueKey.err"
+    if ($epicBranch) {
+        $epicNote = @"
+Epic / milestone-branch flow: this issue belongs to epic branch '$epicBranch'. Do NOT use the standard feat->dev flow — follow the "Epic / milestone-branch flow" section of the dispatcher prompt. Base your feature branch on '$epicBranch' (create '$epicBranch' from origin/dev and push it if it does not exist yet), open the PR with base '$epicBranch', and after the local build+tests pass with no red CI, merge it into '$epicBranch'.
+Auto-merge: $autoMerge
+(The line above is the exact gate token. If it reads "Auto-merge: False", do NOT merge — leave the PR open against '$epicBranch' for a human and finish as review/done as usual. If it reads "Auto-merge: True", merge per step 6 of the Epic flow.)
+Never open a PR into dev/master/main for this issue; the whole epic is promoted to dev in one human-reviewed PR later.
+"@
+    } else {
+        $epicNote = "Epic / milestone-branch flow: none. Use the standard flow — feat off origin/dev, PR into dev, a human merges."
+    }
+
     $prompt  = (Get-Content (Join-Path $WorkerDir "dispatcher-prompt.md") -Raw) + @"
 
 ## This run (set by the dispatcher script)
 Process ONLY issue $issueKey. Skip the JQL search in step 1 — the issue is already selected.
 Repository for this issue: '$repoPath' (your current working directory). All git/build/test/PR work happens in this repository.
+$epicNote
 "@
 
-    Write-Host "[worker] $issueKey START repo=$repoLabel ($repoPath)" -ForegroundColor Cyan
-    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey START repo=$repoLabel"
+    $epicLog = if ($epicBranch) { " epic=$epicBranch autoMerge=$autoMerge" } else { "" }
+    Write-Host "[worker] $issueKey START repo=$repoLabel ($repoPath)$epicLog" -ForegroundColor Cyan
+    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey START repo=$repoLabel$epicLog"
 
     $finalCost = "?"
     claude -p $prompt `
