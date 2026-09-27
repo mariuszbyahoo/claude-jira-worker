@@ -8,10 +8,24 @@
 # so co-dependent tickets stack without a human merge between them. Tickets WITHOUT `epic:*` keep the
 # unchanged feat->dev + human-merge flow. `no-auto-merge` forces the human path even inside an epic
 # (use it for migration-bearing / irreversible tickets). The final epic/<name> -> dev PR is a human's.
+#
+# -KeepOpen: pause at the very end so a manually started window can be read. OFF by default - the
+# 3-min scheduled task (run-hidden.vbs) must never block.
+
+param([switch]$KeepOpen)
 
 $WorkerDir = Join-Path $HOME ".claude-worker"
 $LogDir    = Join-Path $WorkerDir "logs"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+. (Join-Path $WorkerDir "worker-lib.ps1")
+
+# A run that neither transitions nor ejects its issue would otherwise repeat at every tick forever.
+$NoProgressFile  = Join-Path $LogDir "no-progress.json"
+$NoProgressLimit = 3
+
+function Wait-KeepOpen {
+    if ($KeepOpen) { Read-Host "[worker] -KeepOpen: press Enter to close" | Out-Null }
+}
 
 $RepoMap = @{
     "repo-api"    = "E:\dev\CreativeCookies\CreativeCookies.VideoHosting"
@@ -62,7 +76,7 @@ function Set-TicketBlocked {
 }
 
 $mutex = New-Object System.Threading.Mutex($false, "ClaudeJiraWorker")
-if (-not $mutex.WaitOne(0)) { Write-Host "[worker] inny run w toku, wychodze"; exit 0 }
+if (-not $mutex.WaitOne(0)) { Write-Host "[worker] inny run w toku, wychodze"; Wait-KeepOpen; exit 0 }
 
 try {
     . (Join-Path $WorkerDir "env.ps1")
@@ -124,20 +138,16 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
         $epicNote = "Epic / milestone-branch flow: none. Use the standard flow - feat off origin/dev, PR into dev, a human merges."
     }
 
-    $prompt  = (Get-Content (Join-Path $WorkerDir "dispatcher-prompt.md") -Raw) + @"
-
-## This run (set by the dispatcher script)
-Process ONLY issue $issueKey. Skip the JQL search in step 1 - the issue is already selected.
-Repository for this issue: '$repoPath' (your current working directory). All git/build/test/PR work happens in this repository.
-$epicNote
-"@
+    $prompt  = Get-WorkerPrompt -PromptPath (Join-Path $WorkerDir "dispatcher-prompt.md") -IssueKey $issueKey -RepoPath $repoPath -EpicNote $epicNote
 
     $epicLog = if ($epicBranch) { " epic=$epicBranch autoMerge=$autoMerge" } else { "" }
     Write-Host "[worker] $issueKey START repo=$repoLabel ($repoPath)$epicLog" -ForegroundColor Cyan
     Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey START repo=$repoLabel$epicLog"
 
     $finalCost = "?"
-    claude -p $prompt `
+    # Prompt goes in on stdin, NOT as an argument - see Set-WorkerUtf8 in worker-lib.ps1.
+    Set-WorkerUtf8
+    $prompt | claude -p `
         --permission-mode acceptEdits `
         --allowedTools "Read,Edit,Write,Glob,Grep,Bash" `
         --max-turns 150 `
@@ -185,7 +195,27 @@ $epicNote
         Get-Content $errFile | Select-Object -Last 20 | ForEach-Object { Write-Host $_ -ForegroundColor Red }
     }
     Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey DONE cost=$finalCost"
+
+    # No-progress guard: still Backlog + claude-todo after the run means nothing happened (no transition,
+    # no self-eject). Eject on the Nth consecutive such run; any movement resets the count.
+    try {
+        $after = Invoke-RestMethod -Uri "https://myhub-byoc-saas.atlassian.net/rest/api/3/issue/${issueKey}?fields=status,labels" -Headers @{ Authorization = "Basic $auth" }
+        $noProgress = ($after.fields.status.name -eq 'Backlog') -and (@($after.fields.labels) -contains 'claude-todo')
+        $n = Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $noProgress
+        if ($noProgress) {
+            Write-Host "[worker] $issueKey NO_PROGRESS $n/$NoProgressLimit (still Backlog + claude-todo)" -ForegroundColor Red
+            Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey NO_PROGRESS $n/$NoProgressLimit log=$jsonl"
+            if ($n -ge $NoProgressLimit) {
+                Set-TicketBlocked $issueKey "$n consecutive runs left $issueKey in Backlog with claude-todo (no transition, no eject). Last run log: $jsonl"
+                Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $false | Out-Null
+            }
+        }
+    } catch {
+        Write-Host "[worker] $issueKey NO_PROGRESS_CHECK_FAILED: $($_.Exception.Message)" -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey NO_PROGRESS_CHECK_FAILED: $($_.Exception.Message)"
+    }
 }
 finally {
     $mutex.ReleaseMutex() | Out-Null
+    Wait-KeepOpen
 }
