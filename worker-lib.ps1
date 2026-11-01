@@ -55,3 +55,50 @@ function Update-NoProgressCount {
     Set-Content -Path $StatePath -Value ($state | ConvertTo-Json -Compress) -Encoding UTF8
     return [int]$state[$IssueKey]
 }
+
+# Docker preflight: the worker's builds/tests need a running Docker engine. Returns the server version,
+# or $null if the CLI is missing or the daemon is down (docker info exits non-zero).
+function Get-DockerServerVersion {
+    $ErrorActionPreference = 'Continue'
+    try {
+        $v = & docker info --format '{{.ServerVersion}}' 2>$null
+        if ($LASTEXITCODE -eq 0 -and $v) { return ([string]($v | Select-Object -First 1)).Trim() }
+    } catch {}   # docker not on PATH
+    return $null
+}
+
+# Dependency gate: every label `blocked-by-KAN-n` names a blocker issue.
+function Get-IssueBlockers {
+    param([object[]]$Labels)
+    return @($Labels | ForEach-Object { if ($_ -cmatch '^blocked-by-(KAN-\d+)$') { $Matches[1] } })
+}
+
+# Returns the first issue (in the given order) whose blockers all have statusCategory.key == 'done',
+# or $null if every issue is blocked. One GET per blocker; a failed lookup counts as unresolved.
+# Skipped issues are only logged - never relabelled or ejected.
+function Select-UnblockedIssue {
+    param(
+        [object[]]$Issues,
+        [Parameter(Mandatory = $true)][hashtable]$Headers,
+        [Parameter(Mandatory = $true)][string]$BaseUrl
+    )
+    foreach ($issue in $Issues) {
+        $blocked = $false
+        foreach ($b in (Get-IssueBlockers $issue.fields.labels)) {
+            try {
+                $bi     = Invoke-RestMethod -Uri "$BaseUrl/rest/api/3/issue/${b}?fields=status" -Headers $Headers
+                $done   = $bi.fields.status.statusCategory.key -eq 'done'
+                $status = $bi.fields.status.name
+            } catch {
+                $done   = $false
+                $status = "lookup failed: $($_.Exception.Message)"
+            }
+            if (-not $done) {
+                Write-Host "[worker] $($issue.key) SKIP blocked-by $b ($status)" -ForegroundColor DarkYellow
+                $blocked = $true
+            }
+        }
+        if (-not $blocked) { return $issue }
+    }
+    return $null
+}

@@ -28,8 +28,8 @@ function Wait-KeepOpen {
 }
 
 $RepoMap = @{
-    "repo-api"    = "E:\dev\CreativeCookies\CreativeCookies.VideoHosting"
-    "repo-client" = "E:\dev\CreativeCookies\CreativeCookies.VideoHosting.ClientApp"
+    "repo-api"    = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting"
+    "repo-client" = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting.ClientApp"
 }
 $DefaultRepoLabel = "repo-api"
 
@@ -81,10 +81,19 @@ if (-not $mutex.WaitOne(0)) { Write-Host "[worker] inny run w toku, wychodze"; W
 try {
     . (Join-Path $WorkerDir "env.ps1")
 
+    # Docker preflight, every run, before any Jira call: with the engine down the build/tests would fail
+    # and the ticket would be burned. Exit 0 untouched - the 3-min scheduler simply retries later.
+    $dockerVersion = Get-DockerServerVersion
+    if (-not $dockerVersion) {
+        Write-Host "[worker] DOCKER_UNAVAILABLE: 'docker info' failed - start Docker Desktop. No Jira issue touched; retry next tick." -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) DOCKER_UNAVAILABLE: docker info failed, run skipped (Jira untouched)"
+        exit 0
+    }
+
     $pair = "{0}:{1}" -f $env:JIRA_EMAIL, $env:JIRA_TOKEN
     $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
     $jql  = [uri]::EscapeDataString('project = KAN AND labels = claude-todo AND status = Backlog ORDER BY priority DESC, created ASC')
-    $uri  = "https://myhub-byoc-saas.atlassian.net/rest/api/3/search/jql?jql=$jql&maxResults=1&fields=key,labels,summary"
+    $uri  = "https://myhub-byoc-saas.atlassian.net/rest/api/3/search/jql?jql=$jql&maxResults=20&fields=key,labels,summary"
     try {
         $resp = Invoke-RestMethod -Uri $uri -Headers @{ Authorization = "Basic $auth" }
     } catch {
@@ -94,7 +103,9 @@ try {
     }
     if (-not $resp.issues -or $resp.issues.Count -eq 0) { Write-Host "[worker] kolejka pusta"; exit 0 }
 
-    $issue     = $resp.issues[0]
+    # Dependency gate: first candidate whose `blocked-by-KAN-n` blockers are all done.
+    $issue = Select-UnblockedIssue -Issues @($resp.issues) -Headers @{ Authorization = "Basic $auth" } -BaseUrl "https://myhub-byoc-saas.atlassian.net"
+    if (-not $issue) { Write-Host "[worker] kolejka pusta (all blocked)"; exit 0 }
     $issueKey  = $issue.key
     $repoLabel = ($issue.fields.labels | Where-Object { $_ -like "repo-*" } | Select-Object -First 1)
     if (-not $repoLabel) { $repoLabel = $DefaultRepoLabel }
