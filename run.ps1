@@ -28,8 +28,8 @@ function Wait-KeepOpen {
 }
 
 $RepoMap = @{
-    "repo-api"    = "E:\dev\CreativeCookies\CreativeCookies.VideoHosting"
-    "repo-client" = "E:\dev\CreativeCookies\CreativeCookies.VideoHosting.ClientApp"
+    "repo-api"    = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting"
+    "repo-client" = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting.ClientApp"
 }
 $DefaultRepoLabel = "repo-api"
 
