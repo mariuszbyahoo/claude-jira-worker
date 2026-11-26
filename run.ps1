@@ -1,7 +1,8 @@
-﻿# claude-jira-worker v8 (Windows/PowerShell) - multi-repo + live output w konsoli
+﻿# claude-jira-worker v8 (Windows PowerShell 5.1 / pwsh 7 on macOS) - multi-repo + live output w konsoli
 # Pobiera 1 ticket `claude-todo` z Jiry, wybiera repo po labelu `repo-*`, implementuje headlessowo
 # i streamuje przebieg (tool cally, teksty) na zywo do terminala. Surowe eventy: logs\run-*.jsonl
-# Wymagania: claude CLI, gh CLI (zalogowany), Git for Windows.
+# Wymagania: claude CLI, gh CLI (zalogowany), git (Git for Windows on Windows), Docker engine.
+# Scheduling: Windows Task Scheduler -> run-hidden.vbs; macOS launchd -> launchd/ (see install.sh).
 #
 # v8 - OPT-IN milestone-branch flow. A ticket labelled `epic:<name>` is built on the shared
 # integration branch `epic/<name>` and auto-merged into it (gate: local build+tests green, no red CI),
@@ -10,7 +11,7 @@
 # (use it for migration-bearing / irreversible tickets). The final epic/<name> -> dev PR is a human's.
 #
 # -KeepOpen: pause at the very end so a manually started window can be read. OFF by default - the
-# 3-min scheduled task (run-hidden.vbs) must never block.
+# 3-min scheduled task (run-hidden.vbs / the launchd agent) must never block.
 
 param([switch]$KeepOpen)
 
@@ -27,11 +28,34 @@ function Wait-KeepOpen {
     if ($KeepOpen) { Read-Host "[worker] -KeepOpen: press Enter to close" | Out-Null }
 }
 
-$RepoMap = @{
-    "repo-api"    = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting"
-    "repo-client" = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting.ClientApp"
+if ($WorkerIsWindows) {
+    $RepoMap = @{
+        "repo-api"    = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting"
+        "repo-client" = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting.ClientApp"
+    }
+} else {
+    # macOS layout: ~/dev/CreativeCookies/<repo>. A mapped repo without a clone is self-ejected below.
+    $CcRoot  = Join-Path (Join-Path $HOME "dev") "CreativeCookies"
+    $RepoMap = @{
+        "repo-api"       = Join-Path $CcRoot "CreativeCookies.VideoHosting"
+        "repo-client"    = Join-Path $CcRoot "CreativeCookies.VideoHosting.ClientApp"
+        "repo-lustworld" = Join-Path $CcRoot "lustworld-client"
+    }
 }
 $DefaultRepoLabel = "repo-api"
+
+# Isolation for the headless claude call: no Cloudflare/prod tooling, no remote shells, and no MCP
+# servers except those in worker-mcp.json (empty), so no user-level MCP servers load. The deny list is a
+# guard rail, not a sandbox - the real boundary is that the worker machine holds no Cloudflare credentials.
+$WorkerDeniedTools = @(
+    "Bash(wrangler:*)", "Bash(npx wrangler:*)", "Bash(cf:*)",
+    "Bash(curl:*api.cloudflare.com*)", "Bash(ssh:*)", "Bash(scp:*)"
+)
+$McpConfig = Join-Path $WorkerDir "worker-mcp.json"
+if (-not (Test-Path $McpConfig)) {
+    # Not copied over (e.g. an existing Windows install): write the same empty config the repo ships.
+    [IO.File]::WriteAllText($McpConfig, '{ "mcpServers": {} }' + "`n", $WorkerUtf8)
+}
 
 function Trunc([string]$s, [int]$n = 160) {
     if (-not $s) { return "" }
@@ -75,10 +99,14 @@ function Set-TicketBlocked {
     }
 }
 
-$mutex = New-Object System.Threading.Mutex($false, "ClaudeJiraWorker")
-if (-not $mutex.WaitOne(0)) { Write-Host "[worker] inny run w toku, wychodze"; Wait-KeepOpen; exit 0 }
+# Single instance: exclusive lock file instead of a named mutex (named mutexes are emulated on macOS).
+$lock = Enter-WorkerLock -Path (Join-Path $WorkerDir "worker.lock")
+if (-not $lock) { Write-Host "[worker] another run in progress, exiting"; Wait-KeepOpen; exit 0 }
 
 try {
+    # macOS: launchd never rotates StandardOut/ErrorPath. Done under the lock so two ticks never race it.
+    if ($IsMacOS) { Invoke-WorkerLogRotation -LogDir $LogDir }
+
     . (Join-Path $WorkerDir "env.ps1")
 
     # Docker preflight, every run, before any Jira call: with the engine down the build/tests would fail
@@ -120,8 +148,12 @@ try {
     if (-not $repoPath -or -not (Test-Path (Join-Path $repoPath ".git"))) {
         Write-Host "[worker] $issueKey SKIPPED: label '$repoLabel', brak klona '$repoPath'" -ForegroundColor Red
         Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED: unknown repo label '$repoLabel' or missing clone at '$repoPath'"
-        $known = ($RepoMap.Keys | Sort-Object) -join ", "
-        Set-TicketBlocked $issueKey "no RepoMap entry for label '$repoLabel' (worker knows $known) - needs a mapping or a different label"
+        if ($repoPath) {
+            Set-TicketBlocked $issueKey "clone missing at $repoPath for label $repoLabel - clone it on the worker machine and re-queue"
+        } else {
+            $known = ($RepoMap.Keys | Sort-Object) -join ", "
+            Set-TicketBlocked $issueKey "no RepoMap entry for label '$repoLabel' (worker knows $known) - needs a mapping or a different label"
+        }
         exit 1
     }
 
@@ -155,12 +187,15 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
     Write-Host "[worker] $issueKey START repo=$repoLabel ($repoPath)$epicLog" -ForegroundColor Cyan
     Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey START repo=$repoLabel$epicLog"
 
-    $finalCost = "?"
+    $finalCost   = "?"
+    $resultEvent = $null
     # Prompt goes in on stdin, NOT as an argument - see Set-WorkerUtf8 in worker-lib.ps1.
     Set-WorkerUtf8
     $prompt | claude -p `
         --permission-mode acceptEdits `
         --allowedTools "Read,Edit,Write,Glob,Grep,Bash" `
+        --disallowedTools ($WorkerDeniedTools -join ",") `
+        --strict-mcp-config --mcp-config $McpConfig `
         --max-turns 150 `
         --output-format stream-json --verbose `
         2>> $errFile | ForEach-Object {
@@ -193,6 +228,7 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
                     }
                 }
                 'result' {
+                    $resultEvent = $e
                     $finalCost = $e.total_cost_usd
                     $color = if ($e.subtype -eq 'success') { 'Green' } else { 'Red' }
                     Write-Host "[result] $($e.subtype) cost=`$$($e.total_cost_usd) turns=$($e.num_turns)" -ForegroundColor $color
@@ -200,10 +236,22 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
                 }
             }
         }
+    $claudeExit = $LASTEXITCODE
 
     if ((Test-Path $errFile) -and (Get-Item $errFile).Length -gt 0) {
         Write-Host "[stderr] --- $errFile ---" -ForegroundColor Red
         Get-Content $errFile | Select-Object -Last 20 | ForEach-Object { Write-Host $_ -ForegroundColor Red }
+    }
+
+    # A failed headless run is never reported as DONE: log it and take the self-eject path, so a human
+    # looks at it instead of the next tick silently retrying. The no-progress guard is skipped (reset).
+    $failure = Get-RunFailureReason -ResultEvent $resultEvent -ExitCode $claudeExit
+    if ($failure) {
+        Write-Host "[worker] $issueKey RUN_FAILED: $failure" -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey FAILED cost=$finalCost reason=$failure log=$jsonl"
+        Set-TicketBlocked $issueKey "headless claude run failed ($failure). Run log on the worker machine: $jsonl"
+        Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $false | Out-Null
+        exit 1
     }
     Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey DONE cost=$finalCost"
 
@@ -227,6 +275,6 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
     }
 }
 finally {
-    $mutex.ReleaseMutex() | Out-Null
+    $lock.Dispose()
     Wait-KeepOpen
 }

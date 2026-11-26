@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# macOS install for claude-jira-worker. Copies the worker into ~/.claude-worker, renders the launchd
+# template into ~/Library/LaunchAgents, and PRINTS the launchctl command - it never loads the job.
+# env.ps1 (Jira token) is not touched: create it yourself from env.ps1.example.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")" && pwd)"
+WORKER="$HOME/.claude-worker"
+LABEL="com.mariusz.claude-jira-worker"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+
+# Newest installed nvm Node 20.x - the worker's builds need Node 20 ahead of any other node on PATH.
+NODE_BIN="$(ls -d "$HOME"/.nvm/versions/node/v20.*/bin 2>/dev/null | sort -V | tail -n 1 || true)"
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN/node" ]; then
+    echo "error: no Node 20 under ~/.nvm/versions/node (nvm install 20)" >&2
+    exit 1
+fi
+
+mkdir -p "$WORKER/logs" "$HOME/Library/LaunchAgents"
+cp "$REPO/run.ps1" "$REPO/worker-lib.ps1" "$REPO/dispatcher-prompt.md" "$REPO/worker-mcp.json" "$WORKER/"
+
+sed -e "s|__HOME__|$HOME|g" -e "s|__NODE_BIN__|$NODE_BIN|g" \
+    "$REPO/launchd/$LABEL.plist.template" > "$PLIST"
+plutil -lint "$PLIST"
+
+echo "Installed to $WORKER, agent rendered to $PLIST (Node: $NODE_BIN)."
+[ -f "$WORKER/env.ps1" ] || echo "Missing: $WORKER/env.ps1 - create it from env.ps1.example before loading the job."
+echo "To start the 3-minute schedule, run:"
+echo "  launchctl bootstrap gui/$(id -u) \"$PLIST\""
+echo "To stop it:"
+echo "  launchctl bootout gui/$(id -u)/$LABEL"
