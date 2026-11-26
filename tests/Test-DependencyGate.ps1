@@ -1,6 +1,7 @@
 # Dependency gate + Docker preflight - pure unit checks, no network, no Docker.
 # Invoke-RestMethod and docker are replaced by script-scope functions (functions win over cmdlets/exes).
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-DependencyGate.ps1
+#   Windows: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-DependencyGate.ps1
+#   macOS:   pwsh -NoProfile -File tests/Test-DependencyGate.ps1
 # Exit code 0 only if every check passes. ASCII-only on purpose (see Test-PromptDelivery.ps1).
 
 $ErrorActionPreference = 'Stop'

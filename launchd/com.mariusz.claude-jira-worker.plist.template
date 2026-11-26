@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  claude-jira-worker LaunchAgent template. Rendered by install.sh into
+  ~/Library/LaunchAgents/com.mariusz.claude-jira-worker.plist with:
+    __HOME__      the user's home directory
+    __NODE_BIN__  the nvm Node 20 bin directory (must come first on PATH)
+  launchd does not read shell profiles, so PATH must name every tool the worker calls:
+  node, claude, gh, docker, dotnet, git.
+  /usr/local/share/dotnet (SDK 10, net10.0 runtimes) must precede /opt/homebrew/bin, whose Homebrew
+  dotnet is SDK 11 with only the 11.0 runtime - net10.0 tests and dotnet-ef 10 would not run on it.
+  /usr/local/bin holds docker (OrbStack symlink).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mariusz.claude-jira-worker</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/pwsh</string>
+        <string>-NoProfile</string>
+        <string>-File</string>
+        <string>__HOME__/.claude-worker/run.ps1</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__HOME__/.claude-worker</string>
+
+    <key>StartInterval</key>
+    <integer>180</integer>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/.claude-worker/logs/launchd.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.claude-worker/logs/launchd.err.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>__NODE_BIN__:__HOME__/.local/bin:/usr/local/share/dotnet:/opt/homebrew/bin:/usr/local/bin:__HOME__/.dotnet/tools:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>DOTNET_ROOT</key>
+        <string>/usr/local/share/dotnet</string>
+    </dict>
+</dict>
+</plist>

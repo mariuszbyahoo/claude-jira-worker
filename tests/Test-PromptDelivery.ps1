@@ -2,10 +2,16 @@
 # The built prompt is delivered to a tiny compiled receiver (standing in for claude.exe) that reports
 # the length / SHA-256 of what it got. The OLD delivery (argv) must fail; the NEW one (stdin) must pass.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-PromptDelivery.ps1
+# Windows-only: it tests Windows argv parsing (CommandLineToArgvW) and compiles its receiver with
+# Add-Type -OutputType ConsoleApplication, which PowerShell 7+ does not support. Skipped elsewhere.
 # Exit code 0 only if old-fails AND new-passes AND the no-progress counter behaves.
 # ASCII-only on purpose (PS 5.1 reads BOM-less .ps1 as ANSI): non-ASCII test chars are built from code points.
 
 $ErrorActionPreference = 'Stop'
+if (-not (($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows)) {
+    Write-Host "SKIPPED: Test-PromptDelivery.ps1 is Windows-only (Windows argv parsing + Add-Type ConsoleApplication); nothing to test on this OS."
+    exit 0
+}
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $root 'worker-lib.ps1')
 
