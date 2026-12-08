@@ -1,14 +1,17 @@
-﻿# claude-jira-worker v8 (Windows PowerShell 5.1 / pwsh 7 on macOS) - multi-repo + live output w konsoli
-# Pobiera 1 ticket `claude-todo` z Jiry, wybiera repo po labelu `repo-*`, implementuje headlessowo
-# i streamuje przebieg (tool cally, teksty) na zywo do terminala. Surowe eventy: logs\run-*.jsonl
-# Wymagania: claude CLI, gh CLI (zalogowany), git (Git for Windows on Windows), Docker engine.
+﻿﻿# claude-jira-worker v9 (Windows PowerShell 5.1 / pwsh 7 on macOS) - strictly sequential tickets
+# One run = one ticket, finished all the way into dev before the next one starts:
+#   1. an open worker PR into dev for a claude-done/claude-todo KAN ticket is handled FIRST (step 4);
+#      no new ticket is picked while one is unmerged;
+#   2. otherwise the next unblocked claude-todo ticket is implemented by a headless `claude -p` run,
+#      branched from a freshly pulled dev; Claude opens the PR and comments, but no longer transitions;
+#   3. run.ps1 then waits for CI, does at most one Claude rebase pass on conflict, and merges the PR into
+#      dev (merge commit) and moves the ticket to Done - or stops at In Review for `human-review`.
+# All status transitions after the PR exists are made here (worker-flow.ps1), never by the model.
+# Requirements: claude CLI, gh CLI (logged in), git, Docker engine.
 # Scheduling: Windows Task Scheduler -> run-hidden.vbs; macOS launchd -> launchd/ (see install.sh).
 #
-# v8 - OPT-IN milestone-branch flow. A ticket labelled `epic:<name>` is built on the shared
-# integration branch `epic/<name>` and auto-merged into it (gate: local build+tests green, no red CI),
-# so co-dependent tickets stack without a human merge between them. Tickets WITHOUT `epic:*` keep the
-# unchanged feat->dev + human-merge flow. `no-auto-merge` forces the human path even inside an epic
-# (use it for migration-bearing / irreversible tickets). The final epic/<name> -> dev PR is a human's.
+# Epic tickets (`epic:<name>`) keep the v8 milestone-branch flow: PR into epic/<name>, Claude merges and
+# transitions itself. The sequential dev-merge step does not apply to them.
 #
 # -KeepOpen: pause at the very end so a manually started window can be read. OFF by default - the
 # 3-min scheduled task (run-hidden.vbs / the launchd agent) must never block.
@@ -19,10 +22,13 @@ $WorkerDir = Join-Path $HOME ".claude-worker"
 $LogDir    = Join-Path $WorkerDir "logs"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 . (Join-Path $WorkerDir "worker-lib.ps1")
+. (Join-Path $WorkerDir "worker-flow.ps1")
+$script:WorkerLogDir = $LogDir
 
 # A run that neither transitions nor ejects its issue would otherwise repeat at every tick forever.
 $NoProgressFile  = Join-Path $LogDir "no-progress.json"
 $NoProgressLimit = 3
+$CiTimeoutFile   = Join-Path $LogDir "ci-timeout.json"
 
 function Wait-KeepOpen {
     if ($KeepOpen) { Read-Host "[worker] -KeepOpen: press Enter to close" | Out-Null }
@@ -44,62 +50,29 @@ if ($WorkerIsWindows) {
 }
 $DefaultRepoLabel = "repo-api"
 
+# The pull_request workflow that must be green before a merge (`name:` of .github/workflows/pr-build.yml).
+$RequiredWorkflows = @{
+    "repo-api"       = "PR Build & Unit Tests"
+    "repo-client"    = "PR Build & Test"
+    "repo-lustworld" = "PR Build & Test"
+}
+
 # Isolation for the headless claude call: no Cloudflare/prod tooling, no remote shells, and no MCP
 # servers except those in worker-mcp.json (empty), so no user-level MCP servers load. The deny list is a
 # guard rail, not a sandbox - the real boundary is that the worker machine holds no Cloudflare credentials.
-$WorkerDeniedTools = @(
+$script:WorkerDeniedTools = @(
     "Bash(wrangler:*)", "Bash(npx wrangler:*)", "Bash(cf:*)",
-    "Bash(curl:*api.cloudflare.com*)", "Bash(ssh:*)", "Bash(scp:*)"
+    "Bash(curl:*api.cloudflare.com*)", "Bash(ssh:*)", "Bash(scp:*)",
+    "Bash(gh workflow run:*)"
 )
-$McpConfig = Join-Path $WorkerDir "worker-mcp.json"
-if (-not (Test-Path $McpConfig)) {
+$script:McpConfig = Join-Path $WorkerDir "worker-mcp.json"
+if (-not (Test-Path $script:McpConfig)) {
     # Not copied over (e.g. an existing Windows install): write the same empty config the repo ships.
-    [IO.File]::WriteAllText($McpConfig, '{ "mcpServers": {} }' + "`n", $WorkerUtf8)
-}
-
-function Trunc([string]$s, [int]$n = 160) {
-    if (-not $s) { return "" }
-    $s = $s -replace "\s+", " "
-    if ($s.Length -le $n) { return $s } else { return $s.Substring(0, $n) + "..." }
-}
-
-# Self-eject: an unbuildable ticket must leave the queue after ONE skip, otherwise it is re-selected
-# by every 3-min tick and wedges the whole queue. Removes `claude-todo`, adds `claude-blocked` and
-# leaves a short comment with the reason. Never prints or logs $env:JIRA_TOKEN.
-function Set-TicketBlocked {
-    param(
-        [Parameter(Mandatory = $true)][string]$IssueKey,
-        [Parameter(Mandatory = $true)][string]$Reason
-    )
-    try {
-        $pair    = "{0}:{1}" -f $env:JIRA_EMAIL, $env:JIRA_TOKEN
-        $a       = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
-        $headers = @{ Authorization = "Basic $a" }
-        $base    = "https://myhub-byoc-saas.atlassian.net/rest/api/3/issue/$IssueKey"
-
-        $labelBody = @{
-            update = @{ labels = @( @{ remove = "claude-todo" }, @{ add = "claude-blocked" } ) }
-        } | ConvertTo-Json -Depth 6 -Compress
-        Invoke-RestMethod -Method Put -Uri $base -Headers $headers -ContentType "application/json" -Body $labelBody | Out-Null
-
-        $commentBody = @{
-            body = @{
-                type    = "doc"
-                version = 1
-                content = @( @{ type = "paragraph"; content = @( @{ type = "text"; text = "claude-jira-worker: skipped and un-queued. $Reason" } ) } )
-            }
-        } | ConvertTo-Json -Depth 12 -Compress
-        Invoke-RestMethod -Method Post -Uri "$base/comment" -Headers $headers -ContentType "application/json" -Body $commentBody | Out-Null
-
-        Write-Host "[worker] $IssueKey EJECTED: claude-todo -> claude-blocked ($Reason)" -ForegroundColor Yellow
-        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $IssueKey BLOCKED: $Reason"
-    } catch {
-        Write-Host "[worker] $IssueKey EJECT_FAILED: $($_.Exception.Message)" -ForegroundColor Red
-        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $IssueKey EJECT_FAILED: $($_.Exception.Message)"
-    }
+    [IO.File]::WriteAllText($script:McpConfig, '{ "mcpServers": {} }' + "`n", $WorkerUtf8)
 }
 
 # Single instance: exclusive lock file instead of a named mutex (named mutexes are emulated on macOS).
+# Holding it also proves that no other worker run is alive (used by the stale-ticket recovery).
 $lock = Enter-WorkerLock -Path (Join-Path $WorkerDir "worker.lock")
 if (-not $lock) { Write-Host "[worker] another run in progress, exiting"; Wait-KeepOpen; exit 0 }
 
@@ -118,21 +91,53 @@ try {
         exit 0
     }
 
-    $pair = "{0}:{1}" -f $env:JIRA_EMAIL, $env:JIRA_TOKEN
-    $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
-    $jql  = [uri]::EscapeDataString('project = KAN AND labels = claude-todo AND status = Backlog ORDER BY priority DESC, created ASC')
-    $uri  = "https://myhub-byoc-saas.atlassian.net/rest/api/3/search/jql?jql=$jql&maxResults=20&fields=key,labels,summary"
+    # Auth precheck: an anonymous search returns 200 with no issues, which used to read as "queue empty".
+    $headers = Initialize-WorkerJira
+    $authState = Test-JiraAuth
+    if ($authState -eq 'auth') {
+        Write-WorkerLog "JIRA_AUTH_FAILED: /rest/api/3/myself returned 401 - check JIRA_EMAIL/JIRA_TOKEN in env.ps1" 'Red'
+        exit 1
+    }
+    if ($authState -ne 'ok') {
+        Write-WorkerLog "JIRA_PRECHECK_FAILED: $($authState -replace '^error: ', '')" 'Red'
+        exit 1
+    }
+
+    # Open worker PRs into dev. Without this list the worker cannot prove nothing is pending -> stop.
     try {
-        $resp = Invoke-RestMethod -Uri $uri -Headers @{ Authorization = "Basic $auth" }
+        $openPrs = @(Get-WorkerOpenPrs -RepoMap $RepoMap -RequiredWorkflows $RequiredWorkflows)
     } catch {
-        Write-Host "[worker] JIRA_PRECHECK_FAILED: $($_.Exception.Message)" -ForegroundColor Red
-        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) JIRA_PRECHECK_FAILED: $($_.Exception.Message)"
+        Write-WorkerLog "GH_PRECHECK_FAILED: $($_.Exception.Message)" 'Red'
+        exit 1
+    }
+
+    # Interrupted-run recovery: In Progress + claude-todo + no open PR -> Backlog (RECOVERED_STALE).
+    try {
+        Invoke-StaleRecovery -OpenPrs $openPrs -NoProgressFile $NoProgressFile -NoProgressLimit $NoProgressLimit | Out-Null
+    } catch {
+        Write-WorkerLog "STALE_RECOVERY_FAILED: $($_.Exception.Message)" 'Red'
+    }
+
+    # Step 1: an unmerged worker PR always goes first. Nothing new is picked in this run.
+    try { $pending = Select-PendingPr -Prs $openPrs } catch { exit 1 }
+    if ($pending) {
+        Write-WorkerLog "$($pending.IssueKey) PENDING PR #$($pending.Number) ($($pending.Repo)) - finishing it before any new ticket" 'Cyan'
+        $outcome = Invoke-PrMergeFlow -Pr $pending -CiTimeoutFile $CiTimeoutFile
+        Write-WorkerLog "$($pending.IssueKey) MERGE_STEP outcome=$outcome" 'Cyan'
+        exit 0
+    }
+
+    $jql  = [uri]::EscapeDataString('project = KAN AND labels = claude-todo AND status = Backlog ORDER BY priority DESC, created ASC')
+    try {
+        $resp = Invoke-Jira -Path "/rest/api/3/search/jql?jql=$jql&maxResults=20&fields=key,labels,summary"
+    } catch {
+        Write-WorkerLog "JIRA_PRECHECK_FAILED: $($_.Exception.Message)" 'Red'
         exit 1
     }
     if (-not $resp.issues -or $resp.issues.Count -eq 0) { Write-Host "[worker] kolejka pusta"; exit 0 }
 
     # Dependency gate: first candidate whose `blocked-by-KAN-n` blockers are all done.
-    $issue = Select-UnblockedIssue -Issues @($resp.issues) -Headers @{ Authorization = "Basic $auth" } -BaseUrl "https://myhub-byoc-saas.atlassian.net"
+    $issue = Select-UnblockedIssue -Issues @($resp.issues) -Headers $headers -BaseUrl $JiraBaseUrl
     if (-not $issue) { Write-Host "[worker] kolejka pusta (all blocked)"; exit 0 }
     $issueKey  = $issue.key
     $repoLabel = ($issue.fields.labels | Where-Object { $_ -like "repo-*" } | Select-Object -First 1)
@@ -166,10 +171,17 @@ try {
         exit 1
     }
 
+    # Step 2: branch from a fresh dev. A failed fast-forward (diverged local dev) is a machine problem,
+    # not the ticket's: log it and leave Jira untouched, like DOCKER_UNAVAILABLE.
+    if (-not $epicBranch) {
+        $syncErr = Sync-DevBranch $repoPath
+        if ($syncErr) {
+            Write-WorkerLog "$issueKey DEV_SYNC_FAILED in ${repoPath}: $syncErr - fix local dev (must fast-forward to origin/dev). Jira untouched." 'Red'
+            exit 1
+        }
+    }
+
     Set-Location $repoPath
-    $stamp   = Get-Date -Format "yyyyMMdd-HHmmss"
-    $jsonl   = Join-Path $LogDir "run-$stamp-$issueKey.jsonl"
-    $errFile = Join-Path $LogDir "run-$stamp-$issueKey.err"
     if ($epicBranch) {
         $epicNote = @"
 Epic / milestone-branch flow: this issue belongs to epic branch '$epicBranch'. Do NOT use the standard feat->dev flow - follow the "Epic / milestone-branch flow" section of the dispatcher prompt. Base your feature branch on '$epicBranch' (create '$epicBranch' from origin/dev and push it if it does not exist yet), open the PR with base '$epicBranch', and after the local build+tests pass with no red CI, merge it into '$epicBranch'.
@@ -178,100 +190,61 @@ Auto-merge: $autoMerge
 Never open a PR into dev/master/main for this issue; the whole epic is promoted to dev in one human-reviewed PR later.
 "@
     } else {
-        $epicNote = "Epic / milestone-branch flow: none. Use the standard flow - feat off origin/dev, PR into dev, a human merges."
+        $epicNote = "Epic / milestone-branch flow: none. Use the standard flow - feat off origin/dev (local dev was just fast-forwarded to it), PR into dev. Do NOT transition the issue or change its labels after the PR exists: the dispatcher script waits for CI, merges and transitions."
     }
 
     $prompt  = Get-WorkerPrompt -PromptPath (Join-Path $WorkerDir "dispatcher-prompt.md") -IssueKey $issueKey -RepoPath $repoPath -EpicNote $epicNote
 
     $epicLog = if ($epicBranch) { " epic=$epicBranch autoMerge=$autoMerge" } else { "" }
-    Write-Host "[worker] $issueKey START repo=$repoLabel ($repoPath)$epicLog" -ForegroundColor Cyan
-    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey START repo=$repoLabel$epicLog"
+    Write-WorkerLog "$issueKey START repo=$repoLabel ($repoPath)$epicLog" 'Cyan'
 
-    $finalCost   = "?"
-    $resultEvent = $null
-    # Prompt goes in on stdin, NOT as an argument - see Set-WorkerUtf8 in worker-lib.ps1.
-    Set-WorkerUtf8
-    $prompt | claude -p `
-        --permission-mode acceptEdits `
-        --allowedTools "Read,Edit,Write,Glob,Grep,Bash" `
-        --disallowedTools ($WorkerDeniedTools -join ",") `
-        --strict-mcp-config --mcp-config $McpConfig `
-        --max-turns 150 `
-        --output-format stream-json --verbose `
-        2>> $errFile | ForEach-Object {
-            Add-Content $jsonl $_
-            try { $e = $_ | ConvertFrom-Json } catch { return }
-            switch ($e.type) {
-                'system' {
-                    if ($e.subtype -eq 'init') { Write-Host "[init] model=$($e.model) cwd=$($e.cwd)" -ForegroundColor DarkCyan }
-                }
-                'assistant' {
-                    foreach ($c in $e.message.content) {
-                        if ($c.type -eq 'text' -and $c.text) {
-                            Write-Host (Trunc $c.text 400) -ForegroundColor White
-                        } elseif ($c.type -eq 'tool_use') {
-                            $inp = ""
-                            try { $inp = Trunc (($c.input | ConvertTo-Json -Compress -Depth 4)) 160 } catch {}
-                            Write-Host "[tool] $($c.name) $inp" -ForegroundColor Yellow
-                        }
-                    }
-                }
-                'user' {
-                    foreach ($c in $e.message.content) {
-                        if ($c.type -eq 'tool_result') {
-                            $txt = ""
-                            if ($c.content -is [string]) { $txt = $c.content }
-                            elseif ($c.content) { $txt = ($c.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join " " }
-                            $color = if ($c.is_error) { 'Red' } else { 'DarkGray' }
-                            Write-Host "  -> $(Trunc $txt 200)" -ForegroundColor $color
-                        }
-                    }
-                }
-                'result' {
-                    $resultEvent = $e
-                    $finalCost = $e.total_cost_usd
-                    $color = if ($e.subtype -eq 'success') { 'Green' } else { 'Red' }
-                    Write-Host "[result] $($e.subtype) cost=`$$($e.total_cost_usd) turns=$($e.num_turns)" -ForegroundColor $color
-                    if ($e.result) { Write-Host (Trunc $e.result 600) -ForegroundColor $color }
-                }
-            }
-        }
-    $claudeExit = $LASTEXITCODE
-
-    if ((Test-Path $errFile) -and (Get-Item $errFile).Length -gt 0) {
-        Write-Host "[stderr] --- $errFile ---" -ForegroundColor Red
-        Get-Content $errFile | Select-Object -Last 20 | ForEach-Object { Write-Host $_ -ForegroundColor Red }
-    }
+    # Standard flow: merging is run.ps1's job, so the model may not merge at all (epic flow still merges).
+    $extraDeny = if ($epicBranch) { @() } else { @("Bash(gh pr merge:*)") }
+    $run = Invoke-HeadlessClaude -Prompt $prompt -RepoPath $repoPath -Tag $issueKey -ExtraDeniedTools $extraDeny
+    $jsonl = $run.Jsonl
 
     # A failed headless run is never reported as DONE: log it and take the self-eject path, so a human
     # looks at it instead of the next tick silently retrying. The no-progress guard is skipped (reset).
-    $failure = Get-RunFailureReason -ResultEvent $resultEvent -ExitCode $claudeExit
-    if ($failure) {
-        Write-Host "[worker] $issueKey RUN_FAILED: $failure" -ForegroundColor Red
-        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey FAILED cost=$finalCost reason=$failure log=$jsonl"
-        Set-TicketBlocked $issueKey "headless claude run failed ($failure). Run log on the worker machine: $jsonl"
+    if ($run.Failure) {
+        Write-WorkerLog "$issueKey FAILED cost=$($run.Cost) reason=$($run.Failure) log=$jsonl" 'Red'
+        Set-TicketBlocked $issueKey "headless claude run failed ($($run.Failure)). Run log on the worker machine: $jsonl"
         Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $false | Out-Null
         exit 1
     }
-    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey DONE cost=$finalCost"
+    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey DONE cost=$($run.Cost)"
+
+    # Steps 3-4: the PR Claude just opened goes straight into the deterministic merge step.
+    if (-not $epicBranch) {
+        try {
+            $mine = @(Get-WorkerOpenPrs -RepoMap @{ $repoLabel = $repoPath } -RequiredWorkflows $RequiredWorkflows | Where-Object { $_.IssueKey -eq $issueKey })
+        } catch {
+            $mine = @()
+            Write-WorkerLog "$issueKey PR_LOOKUP_FAILED: $($_.Exception.Message) (next run picks the PR up as pending)" 'Red'
+        }
+        if ($mine.Count) {
+            Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $false | Out-Null
+            $outcome = Invoke-PrMergeFlow -Pr $mine[0] -CiTimeoutFile $CiTimeoutFile
+            Write-WorkerLog "$issueKey MERGE_STEP outcome=$outcome" 'Cyan'
+            exit 0
+        }
+        Write-WorkerLog "$issueKey NO_PR: run finished without an open PR into dev (question/blocked/verification-only, or a stall)" 'DarkYellow'
+    }
 
     # No-progress guard: still Backlog + claude-todo after the run means nothing happened (no transition,
     # no self-eject). Eject on the Nth consecutive such run; any movement resets the count.
     try {
-        $after = Invoke-RestMethod -Uri "https://myhub-byoc-saas.atlassian.net/rest/api/3/issue/${issueKey}?fields=status,labels" -Headers @{ Authorization = "Basic $auth" }
+        $after = Get-JiraIssue $issueKey
         $noProgress = ($after.fields.status.name -eq 'Backlog') -and (@($after.fields.labels) -contains 'claude-todo')
         $n = Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $noProgress
         if ($noProgress) {
-            Write-Host "[worker] $issueKey NO_PROGRESS $n/$NoProgressLimit (still Backlog + claude-todo)" -ForegroundColor Red
-            Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey NO_PROGRESS $n/$NoProgressLimit log=$jsonl"
+            Write-WorkerLog "$issueKey NO_PROGRESS $n/$NoProgressLimit (still Backlog + claude-todo) log=$jsonl" 'Red'
             if ($n -ge $NoProgressLimit) {
                 Set-TicketBlocked $issueKey "$n consecutive runs left $issueKey in Backlog with claude-todo (no transition, no eject). Last run log: $jsonl"
                 Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $false | Out-Null
             }
         }
     } catch {
-        Write-Host "[worker] $issueKey NO_PROGRESS_CHECK_FAILED: $($_.Exception.Message)" -ForegroundColor Red
-        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey NO_PROGRESS_CHECK_FAILED: $($_.Exception.Message)"
+        Write-WorkerLog "$issueKey NO_PROGRESS_CHECK_FAILED: $($_.Exception.Message)" 'Red'
     }
 }
 finally {
