@@ -17,7 +17,7 @@ if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN/node" ]; then
 fi
 
 mkdir -p "$WORKER/logs" "$HOME/Library/LaunchAgents"
-cp "$REPO/run.ps1" "$REPO/worker-lib.ps1" "$REPO/dispatcher-prompt.md" "$REPO/worker-mcp.json" "$WORKER/"
+cp "$REPO/run.ps1" "$REPO/worker-lib.ps1" "$REPO/worker-flow.ps1" "$REPO/dispatcher-prompt.md" "$REPO/worker-mcp.json" "$WORKER/"
 
 sed -e "s|__HOME__|$HOME|g" -e "s|__NODE_BIN__|$NODE_BIN|g" \
     "$REPO/launchd/$LABEL.plist.template" > "$PLIST"
