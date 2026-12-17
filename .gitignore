@@ -6,3 +6,9 @@ env.ps1
 logs/
 *.jsonl
 *.err
+
+.DS_Store
+
+# Local-only AI agent preferences & system reference
+AGENTS.md
+docs/SYSTEM_REFERENCE.md
