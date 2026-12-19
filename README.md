@@ -1,5 +1,17 @@
 # claude-jira-worker
 
+An unattended worker that takes tickets from a Jira queue and has Claude Code implement them, one at a
+time, from ticket to merged pull request. You label a ticket, and the worker runs Claude Code headless in
+the right repository, waits for CI and merges the PR into `dev`. I use it on a production SaaS, so queued
+work moves forward without anyone watching a terminal. Claude writes the code, but plain PowerShell
+decides whether it gets merged, and tickets that are unclear, conflicting or failing CI go back to a human
+in Jira.
+
+It is built around one setup: the project key, repository map, required workflow names and Jira transition
+ids are set in `run.ps1` and `worker-flow.ps1`, so adjust those before using it elsewhere.
+
+## How it works
+
 Picks one `claude-todo` issue from Jira (project KAN) every 3 minutes, selects the repository by its
 `repo-*` label, implements it with a headless `claude -p` run and merges its PR into `dev` before the
 next issue starts (see *Sequential merge flow*). Runs on Windows (Windows PowerShell
@@ -14,7 +26,7 @@ next issue starts (see *Sequential merge flow*). Runs on Windows (Windows PowerS
 | `worker-flow.ps1` | Sequential merge flow: auth precheck, stale-run recovery, pending-PR detection, CI wait, rebase pass, merge, Jira transitions. |
 | `dispatcher-prompt.md` | Prompt handed to the headless run. |
 | `worker-mcp.json` | Empty MCP config used with `--strict-mcp-config`, so no user-level MCP servers load. |
-| `env.ps1.example` | Template for `~/.claude-worker/env.ps1` (Jira email + token; never committed). |
+| `env.ps1.example` | Template for `~/.claude-worker/env.ps1` (Jira site, email and token; never committed). |
 | `run-hidden.vbs` | **Windows only.** Task Scheduler entry point that starts `run.ps1` without a console window. Not used on macOS. |
 | `launchd/*.plist.template` | **macOS only.** LaunchAgent template (every 180 s), rendered by `install.sh`. |
 | `install.sh` | **macOS only.** Copies the worker to `~/.claude-worker`, renders the LaunchAgent, prints the `launchctl` command. |
@@ -28,6 +40,9 @@ to `%USERPROFILE%\.claude-worker`, create `env.ps1`, and point the `ClaudeJiraWo
 macOS: run `./install.sh`, create `~/.claude-worker/env.ps1` from `env.ps1.example`, then run the
 `launchctl bootstrap` command that `install.sh` prints. Repositories are expected under
 `~/dev/CreativeCookies/<repo>`.
+
+`env.ps1` sets `JIRA_SITE` (host name only, such as `your-site.atlassian.net`), `JIRA_EMAIL` and
+`JIRA_TOKEN`. Without a valid `JIRA_SITE` the run logs `JIRA_SITE_INVALID` and exits 1.
 
 ## Sequential merge flow
 

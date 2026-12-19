@@ -269,10 +269,30 @@ $script:Tickets['KAN-7'].Status = 'In Progress'; Invoke-StaleRecovery -OpenPrs @
 $script:Tickets['KAN-7'].Status = 'In Progress'; Invoke-StaleRecovery -OpenPrs @() -NoProgressFile $np | Out-Null
 Check 'stale: 3rd recovery of the same ticket ejects it (no endless loop)' ($script:Tickets['KAN-7'].Labels.Contains('claude-blocked'))
 
+# ================================================================ JIRA_SITE
+$savedSite = $env:JIRA_SITE
+foreach ($c in @(@('example.atlassian.net', 'plain host'), @(' https://example.atlassian.net/ ', 'pasted URL'))) {
+    $env:JIRA_SITE = $c[0]
+    Initialize-WorkerJira | Out-Null
+    Check "JIRA_SITE: base URL from $($c[1])" ($script:JiraBaseUrl -eq 'https://example.atlassian.net') $script:JiraBaseUrl
+    Check "JIRA_SITE: bare host left for the prompt, $($c[1])" ($env:JIRA_SITE -eq 'example.atlassian.net')
+}
+foreach ($bad in @('', 'example.atlassian.net/x', 'user@example.com')) {
+    $env:JIRA_SITE = $bad
+    $threw = $false
+    try { Initialize-WorkerJira | Out-Null } catch { $threw = "$_" -match 'JIRA_SITE' }
+    Check "JIRA_SITE: '$bad' is refused" $threw
+}
+$env:JIRA_SITE = $savedSite
+foreach ($f in @('run.ps1', 'worker-flow.ps1', 'worker-lib.ps1', 'dispatcher-prompt.md')) {
+    Check "${f}: no hardcoded Jira site" ((Get-Content (Join-Path $root $f) -Raw) -notmatch 'https?://[\w-]+\.atlassian\.net')
+}
+
 # ================================================================ run.ps1 wiring (static: run.ps1 needs HOME paths + env.ps1)
 $src = Get-Content (Join-Path $root 'run.ps1') -Raw
 function Pos([string]$needle) { $src.IndexOf($needle) }
 Check 'run.ps1: auth precheck before the queue search'      ((Pos 'Test-JiraAuth') -gt 0 -and (Pos 'Test-JiraAuth') -lt (Pos "labels = claude-todo AND status = Backlog"))
+Check 'run.ps1: JIRA_SITE_INVALID stops the run'             ($src -match 'JIRA_SITE_INVALID')
 Check 'run.ps1: JIRA_AUTH_FAILED on 401'                     ($src -match 'JIRA_AUTH_FAILED')
 Check 'run.ps1: stale recovery + pending PR before the search' ((Pos 'Invoke-StaleRecovery -OpenPrs') -lt (Pos 'Select-PendingPr') -and (Pos 'Select-PendingPr') -lt (Pos "labels = claude-todo AND status = Backlog"))
 Check 'run.ps1: pending PR handled -> exit before new ticket' ($src -match '(?s)if \(\$pending\) \{.*?Invoke-PrMergeFlow.*?exit 0')

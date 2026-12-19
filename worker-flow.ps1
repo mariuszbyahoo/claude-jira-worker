@@ -11,7 +11,7 @@
 #   - the only force-push is --force-with-lease to that PR's own feature branch after a rebase pass;
 #   - a done-category ticket is never transitioned again (an external Done always wins).
 
-$JiraBaseUrl = "https://myhub-byoc-saas.atlassian.net"
+$JiraBaseUrl = $null   # set by Initialize-WorkerJira from JIRA_SITE (env.ps1 is loaded after this file)
 
 # KAN workflow transition ids (read from the issue transitions endpoint, 2026-12-07).
 $JiraTransition = @{ Backlog = "11"; InProgress = "31"; InReview = "2"; Blocked = "41"; Done = "51" }
@@ -59,7 +59,13 @@ function Write-WorkerLog {
     if ($script:WorkerLogDir) { Add-Content (Join-Path $script:WorkerLogDir "summary.log") "$(Get-Date -Format s) $Line" }
 }
 
+# Builds the base URL and auth headers from JIRA_SITE, JIRA_EMAIL and JIRA_TOKEN. JIRA_SITE is cleaned in
+# place, because the headless run inherits it and uses it as a bare host name.
 function Initialize-WorkerJira {
+    $site = "$env:JIRA_SITE".Trim() -replace '^https?://', '' -replace '/+$', ''
+    if ($site -notmatch '^[A-Za-z0-9.-]+$') { throw "JIRA_SITE is missing or not a host name - set it in env.ps1, e.g. your-site.atlassian.net" }
+    $env:JIRA_SITE = $site
+    $script:JiraBaseUrl = "https://$site"
     $pair = "{0}:{1}" -f $env:JIRA_EMAIL, $env:JIRA_TOKEN
     $script:JiraHeaders = @{ Authorization = "Basic " + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair)) }
     return $script:JiraHeaders

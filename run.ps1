@@ -92,7 +92,10 @@ try {
     }
 
     # Auth precheck: an anonymous search returns 200 with no issues, which used to read as "queue empty".
-    $headers = Initialize-WorkerJira
+    try { $headers = Initialize-WorkerJira } catch {
+        Write-WorkerLog "JIRA_SITE_INVALID: $($_.Exception.Message)" 'Red'
+        exit 1
+    }
     $authState = Test-JiraAuth
     if ($authState -eq 'auth') {
         Write-WorkerLog "JIRA_AUTH_FAILED: /rest/api/3/myself returned 401 - check JIRA_EMAIL/JIRA_TOKEN in env.ps1" 'Red'
