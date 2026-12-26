@@ -1,5 +1,5 @@
 # worker-flow.ps1 - sequential merge flow for run.ps1: auth precheck, stale-run recovery, pending-PR
-# detection and the deterministic CI-wait / rebase / merge / Jira-transition step.
+# detection and the deterministic CI-wait / conflict / gate / merge / Jira-transition step.
 # Keep this file ASCII-only (PowerShell 5.1 reads a BOM-less .ps1 as the ANSI codepage).
 #
 # Every outside call goes through one of the small wrappers below (Invoke-Jira, Invoke-Gh, Invoke-Git,
@@ -7,8 +7,11 @@
 #
 # Safety rules enforced here, not by the model:
 #   - only PRs with base 'dev' and head 'feat/KAN-<n>-*' are ever merged, and only with green checks;
+#   - never merged: human-review or no-auto-merge tickets, migrations, public API contract changes,
+#     deployment/server files, a lowered coverage threshold, AI attribution, [skip ci];
+#   - never merged: a head on which the implementation run did not report green local tests;
 #   - the merge pins the head SHA the checks ran on (--match-head-commit);
-#   - the only force-push is --force-with-lease to that PR's own feature branch after a rebase pass;
+#   - nothing is ever force-pushed (a conflict is resolved by merging dev into the feature branch);
 #   - a done-category ticket is never transitioned again (an external Done always wins).
 
 $JiraBaseUrl = $null   # set by Initialize-WorkerJira from JIRA_SITE (env.ps1 is loaded after this file)
@@ -22,6 +25,13 @@ $CiTimeoutLimit     = 3      # consecutive runs whose CI never finished -> claud
 $MergeablePolls     = 10     # GitHub computes mergeability lazily; UNKNOWN for a few seconds
 $MergeablePollSecs  = 15
 
+$JiraTimeoutSeconds = 30
+$GhTimeoutSeconds   = 120
+$GitTimeoutSeconds  = 300
+
+# Untracked files that live in the repos on purpose; they never count as dirt and are never touched.
+$WorkerIgnoredDirt  = @('gource.ppm', 'myhub-history.mp4')
+
 # ---------------------------------------------------------------------------------------------------
 # Wrappers (mocked by tests)
 
@@ -29,26 +39,18 @@ function Invoke-Jira {
     param([string]$Method = 'Get', [Parameter(Mandatory = $true)][string]$Path, [object]$Body)
     $p = @{ Method = $Method; Uri = "$JiraBaseUrl$Path"; Headers = $script:JiraHeaders }
     if ($null -ne $Body) { $p.ContentType = 'application/json'; $p.Body = ($Body | ConvertTo-Json -Depth 12 -Compress) }
-    return Invoke-RestMethod @p
+    $limit = Get-HttpTimeoutParams $JiraTimeoutSeconds
+    return Invoke-RestMethod @p @limit
 }
 
 # Runs gh; returns { Out = stdout text; Err = stderr text; Code = exit code }. Never throws.
 function Invoke-Gh {
-    $ErrorActionPreference = 'Continue'
-    $all = & gh @args 2>&1
-    $code = $LASTEXITCODE
-    $out = @($all | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) -join "`n"
-    $err = @($all | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) -join "`n"
-    return [pscustomobject]@{ Out = $out; Err = $err; Code = $code }
+    return Invoke-NativeProcess -FilePath 'gh' -Arguments $args -TimeoutSec $GhTimeoutSeconds
 }
 
+# Note: PowerShell swallows a literal `--` here, so callers do not use it.
 function Invoke-Git {
-    $ErrorActionPreference = 'Continue'
-    $all = & git @args 2>&1
-    $code = $LASTEXITCODE
-    $out = @($all | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) -join "`n"
-    $err = @($all | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) -join "`n"
-    return [pscustomobject]@{ Out = $out; Err = $err; Code = $code }
+    return Invoke-NativeProcess -FilePath 'git' -Arguments $args -TimeoutSec $GitTimeoutSeconds
 }
 
 function Wait-Seconds([int]$Seconds) { Start-Sleep -Seconds $Seconds }
@@ -125,7 +127,7 @@ function Set-IssueTransition([string]$IssueKey, [string]$TransitionId, [string]$
 }
 
 # Self-eject: claude-todo/claude-done -> claude-blocked plus a comment, optionally a transition
-# (Blocked for red CI / failed rebase). Never prints or logs $env:JIRA_TOKEN.
+# (Blocked for red CI / failed conflict pass / timeout). Never prints or logs $env:JIRA_TOKEN.
 function Set-TicketBlocked {
     param(
         [Parameter(Mandatory = $true)][string]$IssueKey,
@@ -177,8 +179,12 @@ function Get-WorkerOpenPrs {
     return @($prs | Sort-Object Number)
 }
 
-# The PR the worker must finish before picking anything new: an open worker PR whose ticket carries
-# claude-done or claude-todo (a run cut off between "PR opened" and "merged") and is not ejected.
+# The PR the worker must finish before picking anything new: a claude-todo ticket whose run was cut off
+# between "PR opened" and "merged". Not pending:
+#   - claude-blocked / claude-question, or a ticket already in the done category;
+#   - a parked PR (claude-done + In Review): a human merges it, the queue goes on;
+#   - claude-todo back in Backlog: unfinished work (usage limit, re-queued by a human) - the queue picks
+#     the ticket again and the run continues on the branch.
 function Select-PendingPr {
     param([object[]]$Prs)
     foreach ($pr in $Prs) {
@@ -187,11 +193,16 @@ function Select-PendingPr {
             throw
         }
         $labels = @($issue.fields.labels)
+        $status = $issue.fields.status
         if ($labels -contains 'claude-blocked' -or $labels -contains 'claude-question') { continue }
-        if ($labels -contains 'claude-done' -or $labels -contains 'claude-todo') {
-            $pr | Add-Member -NotePropertyName Issue -NotePropertyValue $issue -Force
-            return $pr
-        }
+        if ($status.statusCategory.key -eq 'done') { continue }
+        if ($labels -contains 'claude-todo') {
+            if ($status.name -eq 'Backlog') { continue }
+        } elseif ($labels -contains 'claude-done') {
+            if ($status.name -eq 'In Review') { continue }
+        } else { continue }
+        $pr | Add-Member -NotePropertyName Issue -NotePropertyValue $issue -Force
+        return $pr
     }
     return $null
 }
@@ -270,52 +281,119 @@ function Wait-PrChecks($Pr) {
 }
 
 # ---------------------------------------------------------------------------------------------------
-# Rebase pass: Claude rebases the feature branch onto origin/dev and runs the test gate, WITHOUT
-# pushing. This function then verifies the result and does the single allowed force-push itself.
+# What the worker never merges, read from the PR itself. Returns the reasons (empty = nothing found).
+# Throws if GitHub cannot be read, so an unreadable PR is never merged.
 
-function Get-RebasePrompt($Pr) {
+$AttributionPattern = '(?i)(co-authored-by:.*(claude|anthropic)|generated (with|by) \[?claude|noreply@anthropic\.com)'
+
+function Get-PrContentBlockers($Pr) {
+    $r = Invoke-Gh api --paginate "repos/$($Pr.Repo)/pulls/$($Pr.Number)/files?per_page=100" --jq '.[] | {filename, previous_filename, patch} | @json'
+    if ($r.Code -ne 0) { throw "cannot list the files of PR #$($Pr.Number): $($r.Err)" }
+    $files = @($r.Out -split "`n" | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+    $why = [ordered]@{}
+    if (-not $files.Count) { $why['files'] = 'the changed files could not be listed' }
+    if ($files.Count -ge 3000) { $why['size'] = 'too many changed files to check' }
+    foreach ($f in $files) {
+        foreach ($n in @($f.filename, $f.previous_filename)) {
+            if (-not $n) { continue }
+            # A .sql file counts wherever it is, except test data under e2e/ or tests/.
+            if ($n -match '(?i)(^|/)migrations?/' -or ($n -match '(?i)\.sql$' -and $n -notmatch '(?i)^(e2e|tests?)/')) { $why['migration'] = "database migration ($n)" }
+            if ($n -match '(?i)(^|/)contract/' -or $n -match '(?i)(^|/)docs/api/') { $why['api'] = "public API contract change ($n)" }
+            if ($n -match '(?i)^(deploy|provisioning)/' -and $n -notmatch '(?i)\.md$') { $why['server'] = "deployment or server files ($n)" }
+            if ($n -match '(?i)^\.github/') { $why['server'] = "CI or deployment workflow ($n)" }
+        }
+        $lines = @("$($f.patch)" -split "`n")
+        if (@($lines | Where-Object { $_ -match '^\+' -and $_ -match $AttributionPattern }).Count) {
+            $why['attribution'] = "AI attribution added in $($f.filename)"
+        }
+        if ($f.filename -match '(^|/)test-coverage-thresholds\.json$') {
+            $min = '"minimum"\s*:\s*([0-9]+(\.[0-9]+)?)'
+            $old = @($lines | Where-Object { $_ -match "^-.*$min" } | ForEach-Object { $null = $_ -match $min; [double]$Matches[1] })
+            $new = @($lines | Where-Object { $_ -match "^\+.*$min" } | ForEach-Object { $null = $_ -match $min; [double]$Matches[1] })
+            $lowered = -not $f.patch
+            for ($i = 0; $i -lt $old.Count; $i++) { if ($i -ge $new.Count -or $new[$i] -lt $old[$i]) { $lowered = $true } }
+            if ($lowered) { $why['coverage'] = "coverage threshold lowered or removed ($($f.filename))" }
+        }
+    }
+    $v = Invoke-Gh pr view $Pr.Number -R $Pr.Repo --json 'title,body,commits'
+    if ($v.Code -ne 0) { throw "gh pr view #$($Pr.Number) failed: $($v.Err)" }
+    $meta = $v.Out | ConvertFrom-Json
+    $text = @($meta.title, $meta.body)
+    foreach ($c in @($meta.commits)) {
+        $text += $c.messageHeadline; $text += $c.messageBody
+        foreach ($a in @($c.authors)) { $text += $a.email }
+    }
+    $all = $text -join "`n"
+    if ($all -match $AttributionPattern) { $why['attribution-meta'] = 'AI attribution in the PR title, body or commits' }
+    if ($all -match '(?i)\[(skip ci|ci skip)\]') { $why['skipci'] = '[skip ci] in the PR or a commit' }
+    return @($why.Values)
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Conflict pass: Claude merges origin/dev into the feature branch and runs the test gate, WITHOUT
+# pushing. This function then verifies the result and does a normal (fast-forward) push itself.
+
+function Get-ConflictPrompt($Pr) {
     return @"
 You are an unattended worker. No human is watching. Repository: current working directory.
-Task: the pull request $($Pr.Url) (branch '$($Pr.HeadRefName)', issue $($Pr.IssueKey)) conflicts with 'dev'. Rebase it.
+Task: the pull request $($Pr.Url) (branch '$($Pr.HeadRefName)', issue $($Pr.IssueKey)) conflicts with 'dev'. Merge dev into it.
 
-1. You are on branch '$($Pr.HeadRefName)', identical to origin/$($Pr.HeadRefName). Run: git fetch origin && git rebase origin/dev
+1. You are on branch '$($Pr.HeadRefName)', identical to origin/$($Pr.HeadRefName). Run: git fetch origin && git merge --no-edit origin/dev
 2. Resolve every conflict by KEEPING BOTH SIDES: dev's changes (other tickets that were merged meanwhile) and this branch's changes. Never drop either side's behaviour; adapt this branch's code to dev where they overlap. Regenerate lock files / generated files instead of hand-merging them.
-3. Full test gate after the rebase: backend 'dotnet build' and 'dotnet test' (Docker is running), frontend 'npm ci' + build + tests if a frontend is in this repo. Fix anything the rebase broke.
-4. Leave the result as commits on '$($Pr.HeadRefName)' with a clean working tree and no rebase in progress.
-5. Do NOT push. Do NOT touch any other branch. Do NOT comment on Jira or GitHub. Do NOT add AI attribution to commits.
-6. If you cannot resolve the conflicts or the tests stay red: run 'git rebase --abort' (if a rebase is in progress), 'git checkout $($Pr.HeadRefName)', 'git reset --hard origin/$($Pr.HeadRefName)', and end your reply with the line REBASE_FAILED: <one-line reason>.
-7. On success end your reply with the line REBASE_OK.
+3. Full test gate after the merge, one build or test command at a time: backend 'dotnet build' and 'dotnet test' (Docker is running), frontend 'npm ci' + build + the full test suite if a frontend is in this repo. Fix anything the merge broke. Never lower a coverage threshold.
+4. Commit the merge and any fix on '$($Pr.HeadRefName)'. Leave a clean working tree and no merge in progress.
+5. Do NOT push. Do NOT rebase, amend or rewrite history. Do NOT touch any other branch. Do NOT comment on Jira or GitHub. No AI attribution anywhere. No command on any server, nothing in Stripe or Cloudflare.
+6. If you cannot resolve the conflicts or the tests stay red: run 'git merge --abort' (if a merge is in progress) and end your reply with the line CONFLICT_FAILED: <one-line reason>.
+7. On success end your reply with the line CONFLICT_OK.
 "@
 }
 
-# Returns $null on success, otherwise a reason.
-function Invoke-RebasePass($Pr) {
+# Returns $null on success, 'USAGE_LIMIT' when the plan limit stopped the run, otherwise a reason.
+function Invoke-ConflictPass($Pr, [string]$Model) {
     $path = $Pr.RepoPath
     $b = $Pr.HeadRefName
-    if ($b -cnotmatch '^feat/KAN-\d+-') { return "refusing to rebase non-feature branch '$b'" }
+    if ($b -cnotmatch '^feat/KAN-\d+-') { return "refusing to touch non-feature branch '$b'" }
     $st = Invoke-Git -C $path status --porcelain
-    if ($st.Code -ne 0 -or $st.Out.Trim()) { return "working tree of $path is not clean" }
+    if ($st.Code -ne 0 -or @(Get-DirtyEntries $st.Out).Count) { return "working tree of $path is not clean" }
     foreach ($a in @(@('fetch', 'origin'), @('checkout', '-B', $b, "origin/$b"))) {
         $r = Invoke-Git -C $path @a
         if ($r.Code -ne 0) { return "git $($a -join ' ') failed: $($r.Err)" }
     }
     $before = (Invoke-Git -C $path rev-parse HEAD).Out.Trim()
 
-    $run = Invoke-HeadlessClaude -Prompt (Get-RebasePrompt $Pr) -RepoPath $path -Tag "$($Pr.IssueKey)-rebase" -ExtraDeniedTools @("Bash(git push:*)", "Bash(gh pr merge:*)")
-    if ($run.Failure) { return "rebase run failed ($($run.Failure)), log $($run.Jsonl)" }
-    if ("$($run.ResultText)" -match 'REBASE_FAILED:\s*(.+)') { return "rebase pass gave up: $($Matches[1].Trim())" }
+    $run = Invoke-HeadlessClaude -Prompt (Get-ConflictPrompt $Pr) -RepoPath $path -Tag "$($Pr.IssueKey)-conflict" -Model $Model -ExtraDeniedTools @("Bash(git push:*)", "Bash(gh pr merge:*)")
 
-    $cur = (Invoke-Git -C $path rev-parse --abbrev-ref HEAD).Out.Trim()
-    if ($cur -ne $b) { return "after the rebase pass HEAD is on '$cur', expected '$b'" }
-    $st = Invoke-Git -C $path status --porcelain
-    if ($st.Out.Trim()) { return "rebase pass left a dirty tree" }
-    if ((Invoke-Git -C $path merge-base --is-ancestor origin/dev HEAD).Code -ne 0) { return "branch does not contain origin/dev after the rebase pass" }
-    $after = (Invoke-Git -C $path rev-parse HEAD).Out.Trim()
-    if ($after -eq $before) { return "rebase pass produced no new commits" }
-
-    $push = Invoke-Git -C $path push "--force-with-lease=refs/heads/${b}:$before" origin "HEAD:refs/heads/$b"
-    if ($push.Code -ne 0) { return "push --force-with-lease to $b failed: $($push.Err)" }
-    Write-WorkerLog "$($Pr.IssueKey) REBASED PR #$($Pr.Number) onto origin/dev ($before -> $after)" 'Cyan'
+    $why = $null
+    if ($run.UsageLimit) { $why = 'USAGE_LIMIT' }
+    elseif ($run.Failure) { $why = "conflict run failed ($($run.Failure)), log $($run.Jsonl)" }
+    elseif ("$($run.ResultText)" -match 'CONFLICT_FAILED:\s*(.+)') { $why = "conflict pass gave up: $($Matches[1].Trim())" }
+    elseif ("$($run.ResultText)" -notmatch 'CONFLICT_OK') { $why = "conflict run did not report CONFLICT_OK" }
+    if (-not $why) {
+        $cur = (Invoke-Git -C $path rev-parse --abbrev-ref HEAD).Out.Trim()
+        $st = Invoke-Git -C $path status --porcelain
+        $after = (Invoke-Git -C $path rev-parse HEAD).Out.Trim()
+        if ($cur -ne $b) { $why = "after the conflict pass HEAD is on '$cur', expected '$b'" }
+        elseif (@(Get-DirtyEntries $st.Out).Count) { $why = "conflict pass left a dirty tree" }
+        elseif ((Invoke-Git -C $path merge-base --is-ancestor origin/dev HEAD).Code -ne 0) { $why = "branch does not contain origin/dev after the conflict pass" }
+        elseif ((Invoke-Git -C $path merge-base --is-ancestor $before HEAD).Code -ne 0) { $why = "conflict pass rewrote history" }
+        elseif ($after -eq $before) { $why = "conflict pass produced no new commits" }
+        else {
+            $push = Invoke-Git -C $path push origin "HEAD:refs/heads/$b"
+            if ($push.Code -ne 0) { $why = "push to $b failed: $($push.Err)" }
+        }
+    }
+    if ($why) {
+        $restore = Restore-DevCheckout -RepoPath $path -Tag "$($Pr.IssueKey)-conflict"
+        if ($restore.Error) { Write-WorkerLog "$($Pr.IssueKey) RESTORE_FAILED in ${path}: $($restore.Error)" 'Red' }
+        return $why
+    }
+    # The run tested the merged head: move the gate to it, if the old head had been confirmed.
+    if ($script:WorkerLogDir) {
+        $gateFile = Join-Path $script:WorkerLogDir 'merge-gate.json'
+        $gate = Get-MergeGate -Path $gateFile -IssueKey $Pr.IssueKey
+        if ($gate -and $gate.sha -eq $before) { Set-MergeGate -Path $gateFile -IssueKey $Pr.IssueKey -Sha $after -Api $gate.api }
+    }
+    Write-WorkerLog "$($Pr.IssueKey) MERGED_DEV into PR #$($Pr.Number) ($before -> $after)" 'Cyan'
     return $null
 }
 
@@ -330,7 +408,8 @@ function Complete-MergedIssue($Pr, [string]$MergeSha, [bool]$ByWorker) {
 }
 
 # The deterministic per-PR step. Returns one of:
-#   MERGED, REVIEW, BLOCKED_CI, BLOCKED_CONFLICT, CI_TIMEOUT, ALREADY_MERGED, CLOSED, REFUSED, ERROR
+#   MERGED, REVIEW (parked for a human), BLOCKED_CI, BLOCKED_CONFLICT, BLOCKED_TESTS, CI_TIMEOUT,
+#   USAGE_LIMIT, ALREADY_MERGED, CLOSED, REFUSED, ERROR
 function Invoke-PrMergeFlow {
     param([Parameter(Mandatory = $true)]$Pr, [string]$CiTimeoutFile)
     $k = $Pr.IssueKey
@@ -347,9 +426,8 @@ function Invoke-PrMergeFlow {
         }
         if ($s.state -ne 'OPEN') { Write-WorkerLog "$k PR #$($Pr.Number) is $($s.state); nothing to do" 'DarkYellow'; return 'CLOSED' }
 
-        $issue = Get-JiraIssue $k
-        $humanReview = @($issue.fields.labels) -contains 'human-review'
-        $rebased = $false
+        $model = Get-TicketModel -Labels @((Get-JiraIssue $k).fields.labels) -Default $env:ANTHROPIC_MODEL
+        $conflictPassed = $false
         $mergeRetried = $false
 
         while ($true) {
@@ -357,15 +435,16 @@ function Invoke-PrMergeFlow {
             # left over from before the conflict would look green.
             $m = Wait-PrMergeable $Pr
             if ($m -eq 'CONFLICTING') {
-                if ($rebased) {
-                    Set-TicketBlocked $k "PR $($Pr.Url) still conflicts with dev after one rebase pass - a human must resolve it." -TransitionId $JiraTransition.Blocked
+                if ($conflictPassed) {
+                    Set-TicketBlocked $k "PR $($Pr.Url) still conflicts with dev after one conflict pass - a human must resolve it." -TransitionId $JiraTransition.Blocked
                     return 'BLOCKED_CONFLICT'
                 }
-                Write-WorkerLog "$k PR #$($Pr.Number) CONFLICTING with dev -> one rebase pass" 'Yellow'
-                $why = Invoke-RebasePass $Pr
-                $rebased = $true
+                Write-WorkerLog "$k PR #$($Pr.Number) CONFLICTING with dev -> one conflict pass" 'Yellow'
+                $why = Invoke-ConflictPass $Pr $model
+                $conflictPassed = $true
+                if ($why -eq 'USAGE_LIMIT') { return 'USAGE_LIMIT' }
                 if ($why) {
-                    Set-TicketBlocked $k "PR $($Pr.Url) conflicts with dev and the rebase pass failed: $why" -TransitionId $JiraTransition.Blocked
+                    Set-TicketBlocked $k "PR $($Pr.Url) conflicts with dev and the conflict pass failed: $why" -TransitionId $JiraTransition.Blocked
                     return 'BLOCKED_CONFLICT'
                 }
                 Wait-Seconds $CiPollSeconds   # let GitHub register the new head and queue the workflow
@@ -388,16 +467,33 @@ function Invoke-PrMergeFlow {
                 return 'BLOCKED_CI'
             }
 
-            # green
-            if ($humanReview) {
+            # Green. Labels are read again now: a human may have added one while CI ran. The head is read
+            # before the content checks, so the merge is pinned to what was checked.
+            $labels = @((Get-JiraIssue $k).fields.labels)
+            $head = (Get-PrState $Pr).headRefOid
+            $gate = $null
+            if ($script:WorkerLogDir) { $gate = Get-MergeGate -Path (Join-Path $script:WorkerLogDir 'merge-gate.json') -IssueKey $k }
+            $tested = [bool]($gate -and $gate.sha -eq $head)
+
+            $reasons = @()
+            if ($labels -contains 'human-review') { $reasons += 'label human-review' }
+            if ($labels -contains 'no-auto-merge') { $reasons += 'label no-auto-merge' }
+            $reasons += @(Get-PrContentBlockers $Pr)
+            if ($tested -and $gate.api -eq 'CHANGED') { $reasons += 'the run reports a public API contract change' }
+            if ($reasons.Count) {
+                $note = $reasons -join '; '
+                if (-not $tested) { $note += '; local tests were NOT confirmed by the run' }
                 $moved = Set-IssueTransition $k $JiraTransition.InReview 'In Review'
                 Set-IssueLabels $k -Add @('claude-done') -Remove @('claude-todo')
-                if ($moved) { Add-IssueComment $k "CI green on $($Pr.Url). Label human-review: left for a human to merge into dev and move to Done." }
-                Write-WorkerLog "$k REVIEW PR #$($Pr.Number) green, human-review -> waiting for a human merge" 'Cyan'
+                if ($moved) { Add-IssueComment $k "CI green on $($Pr.Url). Not merged by the worker ($note): left for a human to merge into dev and move to Done." }
+                Write-WorkerLog "$k REVIEW PR #$($Pr.Number) green, parked for a human: $note" 'Cyan'
                 return 'REVIEW'
             }
+            if (-not $tested -or -not $gate.api) {
+                Set-TicketBlocked $k "PR $($Pr.Url) left open: the run did not report green local tests and the API contract state for head $head (interrupted run, or commits added after it). Check it and merge by hand, or re-queue." -TransitionId $JiraTransition.Blocked
+                return 'BLOCKED_TESTS'
+            }
 
-            $head = (Get-PrState $Pr).headRefOid
             $mr = Invoke-Gh pr merge $Pr.Number -R $Pr.Repo --merge --match-head-commit $head
             if ($mr.Code -ne 0) {
                 if ($mr.Err -match 'not mergeable|conflict' -and -not $mergeRetried) { $mergeRetried = $true; continue }
@@ -424,8 +520,9 @@ function Invoke-PrMergeFlow {
 
 # ---------------------------------------------------------------------------------------------------
 # Headless claude run with live console output. Raw events go to logs/run-<stamp>-<tag>.jsonl.
-# Uses $script:WorkerDeniedTools, $script:McpConfig, $script:WorkerLogDir set by run.ps1.
-# Returns { Failure = $null or reason; Cost; Jsonl; ResultText }.
+# Uses $script:WorkerDeniedTools, $script:McpConfig, $script:ClaudeSettings, $script:WorkerLogDir set by
+# run.ps1. Hard timeout: WORKER_RUN_TIMEOUT_MINUTES (default 60); the process tree is killed.
+# Returns { Failure = $null or reason; TimedOut; TimeoutMinutes; UsageLimit; Model; Cost; Jsonl; ResultText }.
 
 function Format-Trunc([string]$s, [int]$n = 160) {
     if (-not $s) { return "" }
@@ -433,73 +530,93 @@ function Format-Trunc([string]$s, [int]$n = 160) {
     if ($s.Length -le $n) { return $s } else { return $s.Substring(0, $n) + "..." }
 }
 
+function Write-ClaudeEvent([string]$Line, [hashtable]$Seen) {
+    try { $e = $Line | ConvertFrom-Json } catch { return }
+    switch ($e.type) {
+        'system' {
+            if ($e.subtype -eq 'init') { $Seen.Model = $e.model; Write-Host "[init] model=$($e.model) cwd=$($e.cwd)" -ForegroundColor DarkCyan }
+        }
+        'rate_limit_event' { $Seen.RateLimit = $e.rate_limit_info }
+        'assistant' {
+            foreach ($c in $e.message.content) {
+                if ($c.type -eq 'text' -and $c.text) {
+                    Write-Host (Format-Trunc $c.text 400) -ForegroundColor White
+                } elseif ($c.type -eq 'tool_use') {
+                    $inp = ""
+                    try { $inp = Format-Trunc (($c.input | ConvertTo-Json -Compress -Depth 4)) 160 } catch {}
+                    Write-Host "[tool] $($c.name) $inp" -ForegroundColor Yellow
+                }
+            }
+        }
+        'user' {
+            foreach ($c in $e.message.content) {
+                if ($c.type -eq 'tool_result') {
+                    $txt = ""
+                    if ($c.content -is [string]) { $txt = $c.content }
+                    elseif ($c.content) { $txt = ($c.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join " " }
+                    $color = if ($c.is_error) { 'Red' } else { 'DarkGray' }
+                    Write-Host "  -> $(Format-Trunc $txt 200)" -ForegroundColor $color
+                }
+            }
+        }
+        'result' {
+            $Seen.Result = $e
+            $color = if ($e.subtype -eq 'success' -and -not $e.is_error) { 'Green' } else { 'Red' }
+            Write-Host "[result] $($e.subtype) cost=`$$($e.total_cost_usd) turns=$($e.num_turns)" -ForegroundColor $color
+            if ($e.result) { Write-Host (Format-Trunc $e.result 600) -ForegroundColor $color }
+        }
+    }
+}
+
 function Invoke-HeadlessClaude {
-    param([Parameter(Mandatory = $true)][string]$Prompt, [Parameter(Mandatory = $true)][string]$RepoPath, [Parameter(Mandatory = $true)][string]$Tag, [string[]]$ExtraDeniedTools = @())
+    param([Parameter(Mandatory = $true)][string]$Prompt, [Parameter(Mandatory = $true)][string]$RepoPath, [Parameter(Mandatory = $true)][string]$Tag, [string[]]$ExtraDeniedTools = @(), [string]$Model)
     $stamp   = Get-Date -Format "yyyyMMdd-HHmmss"
     $jsonl   = Join-Path $script:WorkerLogDir "run-$stamp-$Tag.jsonl"
     $errFile = Join-Path $script:WorkerLogDir "run-$stamp-$Tag.err"
-    $script:LastResultEvent = $null
+    $minutes = Get-RunTimeoutMinutes $env:WORKER_RUN_TIMEOUT_MINUTES
+    $cli = @(
+        '-p',
+        '--permission-mode', 'acceptEdits',
+        '--allowedTools', 'Read,Edit,Write,Glob,Grep,Bash',
+        '--disallowedTools', ((@($script:WorkerDeniedTools) + $ExtraDeniedTools) -join ','),
+        '--strict-mcp-config', '--mcp-config', $script:McpConfig,
+        '--settings', $script:ClaudeSettings,
+        '--max-turns', '150',
+        '--output-format', 'stream-json', '--verbose'
+    )
+    if ($Model) { $cli += @('--model', $Model) }
+    $seen = @{ Result = $null; RateLimit = $null; Model = $null }
     Push-Location $RepoPath
     try {
-        # Prompt goes in on stdin, NOT as an argument - see Set-WorkerUtf8 in worker-lib.ps1.
-        Set-WorkerUtf8
-        $Prompt | claude -p `
-            --permission-mode acceptEdits `
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash" `
-            --disallowedTools ((@($script:WorkerDeniedTools) + $ExtraDeniedTools) -join ",") `
-            --strict-mcp-config --mcp-config $script:McpConfig `
-            --max-turns 150 `
-            --output-format stream-json --verbose `
-            2>> $errFile | ForEach-Object {
-                Add-Content $jsonl $_
-                try { $e = $_ | ConvertFrom-Json } catch { return }
-                switch ($e.type) {
-                    'system' {
-                        if ($e.subtype -eq 'init') { Write-Host "[init] model=$($e.model) cwd=$($e.cwd)" -ForegroundColor DarkCyan }
-                    }
-                    'assistant' {
-                        foreach ($c in $e.message.content) {
-                            if ($c.type -eq 'text' -and $c.text) {
-                                Write-Host (Format-Trunc $c.text 400) -ForegroundColor White
-                            } elseif ($c.type -eq 'tool_use') {
-                                $inp = ""
-                                try { $inp = Format-Trunc (($c.input | ConvertTo-Json -Compress -Depth 4)) 160 } catch {}
-                                Write-Host "[tool] $($c.name) $inp" -ForegroundColor Yellow
-                            }
-                        }
-                    }
-                    'user' {
-                        foreach ($c in $e.message.content) {
-                            if ($c.type -eq 'tool_result') {
-                                $txt = ""
-                                if ($c.content -is [string]) { $txt = $c.content }
-                                elseif ($c.content) { $txt = ($c.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join " " }
-                                $color = if ($c.is_error) { 'Red' } else { 'DarkGray' }
-                                Write-Host "  -> $(Format-Trunc $txt 200)" -ForegroundColor $color
-                            }
-                        }
-                    }
-                    'result' {
-                        $script:LastResultEvent = $e
-                        $color = if ($e.subtype -eq 'success') { 'Green' } else { 'Red' }
-                        Write-Host "[result] $($e.subtype) cost=`$$($e.total_cost_usd) turns=$($e.num_turns)" -ForegroundColor $color
-                        if ($e.result) { Write-Host (Format-Trunc $e.result 600) -ForegroundColor $color }
-                    }
-                }
-            }
-        $exit = $LASTEXITCODE
+        # Prompt goes in on stdin, NOT as an argument (argv parsing on Windows would cut it).
+        $proc = Invoke-NativeProcess -FilePath 'claude' -Arguments $cli -InputText $Prompt -TimeoutSec ($minutes * 60) -OnLine {
+            param($line)
+            Add-Content -Path $jsonl -Value $line -Encoding UTF8
+            Write-ClaudeEvent $line $seen
+        }
     } finally { Pop-Location }
 
-    if ((Test-Path $errFile) -and (Get-Item $errFile).Length -gt 0) {
+    if ($proc.Err) {
+        Add-Content -Path $errFile -Value $proc.Err -Encoding UTF8
         Write-Host "[stderr] --- $errFile ---" -ForegroundColor Red
         Get-Content $errFile | Select-Object -Last 20 | ForEach-Object { Write-Host $_ -ForegroundColor Red }
     }
-    $ev = $script:LastResultEvent
+    $ev = $seen.Result
+    $failure = if ($proc.TimedOut) { "timeout after $minutes min" } else { Get-RunFailureReason -ResultEvent $ev -ExitCode $proc.Code }
+    $limit = if ($failure) { Get-UsageLimit -ResultEvent $ev -RateLimit $seen.RateLimit } else { $null }
+    if ($limit) {
+        Set-UsagePause -Path (Join-Path $script:WorkerLogDir 'usage-limit.json') -Until $limit.Until
+        Write-WorkerLog "USAGE_LIMIT ($Tag): $($limit.Message) - no ticket is taken until $($limit.Until.ToLocalTime().ToString('yyyy-MM-dd HH:mm zzz')) ($($limit.Source))" 'Yellow'
+    }
     return [pscustomobject]@{
-        Failure    = (Get-RunFailureReason -ResultEvent $ev -ExitCode $exit)
-        Cost       = $(if ($ev) { $ev.total_cost_usd } else { "?" })
-        Jsonl      = $jsonl
-        ResultText = $(if ($ev) { [string]$ev.result } else { "" })
+        Failure        = $failure
+        TimedOut       = [bool]($proc.TimedOut -and -not $limit)
+        TimeoutMinutes = $minutes
+        UsageLimit     = $limit
+        Model          = $seen.Model
+        Cost           = $(if ($ev) { $ev.total_cost_usd } else { "?" })
+        Jsonl          = $jsonl
+        ResultText     = $(if ($ev) { [string]$ev.result } else { "" })
     }
 }
 
@@ -512,4 +629,62 @@ function Sync-DevBranch([string]$RepoPath) {
         if ($r.Code -ne 0) { return "git $($a -join ' ') failed: $($r.Err)" }
     }
     return $null
+}
+
+# `git status --porcelain` output -> the entries that count as dirt.
+function Get-DirtyEntries([string]$Porcelain) {
+    $skip = ($WorkerIgnoredDirt | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    return @($Porcelain -split "`n" | Where-Object { $_.Trim() -and $_ -notmatch $skip })
+}
+
+# After a run that started on a clean tree: saves everything it left behind into the log folder, then
+# returns the clone to a clean dev equal to origin/dev. Nothing is thrown away unless it was saved first.
+# Returns { Error = $null or reason; Saved = paths written }.
+function Restore-DevCheckout {
+    param([Parameter(Mandatory = $true)][string]$RepoPath, [Parameter(Mandatory = $true)][string]$Tag)
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $prefix = Join-Path $script:WorkerLogDir "saved-$stamp-$Tag"
+    $saved = @()
+    function Fail($why) { return [pscustomobject]@{ Error = $why; Saved = $saved } }
+
+    $st = Invoke-Git -C $RepoPath status --porcelain
+    if ($st.Code -ne 0) { return (Fail "git status failed: $($st.Err)") }
+    if (@(Get-DirtyEntries $st.Out).Count) {
+        $add = @('add', '-A', '.') + @($WorkerIgnoredDirt | ForEach-Object { ":(exclude)$_" })
+        $r = Invoke-Git -C $RepoPath @add
+        if ($r.Code -ne 0) { return (Fail "git add failed, tree left as is: $($r.Err)") }
+        $patch = "$prefix.patch"
+        $r = Invoke-Git -C $RepoPath diff --cached --binary "--output=$patch" HEAD
+        if ($r.Code -ne 0 -or -not (Test-Path $patch)) { return (Fail "could not save the diff, tree left as is: $($r.Err)") }
+        $saved += $patch
+    }
+    $ahead = Invoke-Git -C $RepoPath log --format=%H origin/dev..HEAD
+    if ($ahead.Code -eq 0 -and $ahead.Out.Trim()) {
+        $dir = "$prefix-commits"
+        $r = Invoke-Git -C $RepoPath format-patch -o $dir origin/dev..HEAD
+        if ($r.Code -ne 0) { return (Fail "could not save the commits, tree left as is: $($r.Err)") }
+        $saved += $dir
+    }
+    Invoke-Git -C $RepoPath rebase --abort | Out-Null   # fails harmlessly when none is in progress
+    Invoke-Git -C $RepoPath merge --abort | Out-Null
+    foreach ($a in @(@('reset', '--hard', 'HEAD'), @('checkout', 'dev'))) {
+        $r = Invoke-Git -C $RepoPath @a
+        if ($r.Code -ne 0) { return (Fail "git $($a -join ' ') failed: $($r.Err)") }
+    }
+    # Commits made straight on local dev would break every later fast-forward: keep them on a backup branch.
+    $local = Invoke-Git -C $RepoPath log --format=%H origin/dev..dev
+    if ($local.Code -eq 0 -and $local.Out.Trim()) {
+        $backup = "worker-backup/$Tag-$stamp"
+        foreach ($a in @(@('branch', $backup, 'dev'), @('reset', '--hard', 'origin/dev'))) {
+            $r = Invoke-Git -C $RepoPath @a
+            if ($r.Code -ne 0) { return (Fail "git $($a -join ' ') failed: $($r.Err)") }
+        }
+        $saved += "branch $backup"
+    }
+    $st = Invoke-Git -C $RepoPath status --porcelain
+    $head = (Invoke-Git -C $RepoPath rev-parse --abbrev-ref HEAD).Out.Trim()
+    if (@(Get-DirtyEntries $st.Out).Count -or $head -ne 'dev') { return (Fail "clone is still not a clean dev (on '$head')") }
+    $what = if ($saved.Count) { "saved: $($saved -join ', ')" } else { "nothing to save" }
+    Write-WorkerLog "$Tag RESTORED clean dev in $RepoPath ($what)" 'Yellow'
+    return [pscustomobject]@{ Error = $null; Saved = $saved }
 }

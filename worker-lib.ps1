@@ -63,14 +63,236 @@ function Update-NoProgressCount {
     return [int]$state[$IssueKey]
 }
 
+# ---------------------------------------------------------------------------------------------------
+# Native processes with a hard timeout. Every git, gh, docker and claude call goes through this, so no
+# child can stall the worker forever.
+
+# Quoting for Windows PowerShell 5.1, whose ProcessStartInfo has no ArgumentList.
+function ConvertTo-NativeArgument([string]$Value) {
+    if ($Value -ne '' -and $Value -notmatch '[\s"]') { return $Value }
+    $v = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $v = [regex]::Replace($v, '(\\+)$', '$1$1')
+    return '"' + $v + '"'
+}
+
+# Kills the process and every descendant.
+function Stop-ProcessTree($Process) {
+    try {
+        if ($Process.GetType().GetMethod('Kill', [type[]]@([bool]))) { $Process.Kill($true) }
+        else { & taskkill /PID $Process.Id /T /F | Out-Null }
+    } catch {}   # already gone
+    try { $null = $Process.WaitForExit(10000) } catch {}
+}
+
+# Runs a program in the current location. $InputText is written to stdin as UTF-8, $OnLine is called for
+# each stdout line as it arrives. Returns { Out; Err; Code; TimedOut }; on timeout the whole process tree
+# is killed and Code is 124. Never throws for a failing program.
+function Invoke-NativeProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [object[]]$Arguments = @(),
+        [double]$TimeoutSec = 120,
+        [string]$InputText,
+        [scriptblock]$OnLine
+    )
+    $cmd = Get-Command -Name $FilePath -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) { return [pscustomobject]@{ Out = ''; Err = "$FilePath not found on PATH"; Code = 127; TimedOut = $false } }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $cmd.Source
+    $psi.WorkingDirectory = (Get-Location).ProviderPath
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $WorkerUtf8
+    $psi.StandardErrorEncoding = $WorkerUtf8
+    $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'   # a credential prompt would hang
+    $list = @(foreach ($a in $Arguments) { foreach ($x in @($a)) { [string]$x } })
+    if ($psi.PSObject.Properties['ArgumentList']) { foreach ($x in $list) { $psi.ArgumentList.Add($x) } }
+    else { $psi.Arguments = (@($list | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' ') }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    try {
+        if ($InputText) {
+            $bytes = $WorkerUtf8.GetBytes($InputText)
+            $null = $proc.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length).Wait(30000)
+        }
+        $proc.StandardInput.Close()
+    } catch {}   # the child exited without reading stdin
+
+    $out = New-Object System.Collections.Generic.List[string]
+    $timedOut = $false
+    $exitedAt = $null
+    $lineTask = $proc.StandardOutput.ReadLineAsync()
+    while ($true) {
+        if ($lineTask.Wait(100)) {
+            $text = $lineTask.Result
+            if ($null -eq $text) { break }
+            $out.Add($text)
+            if ($OnLine) { $null = & $OnLine $text }
+            $lineTask = $proc.StandardOutput.ReadLineAsync()
+        } elseif ($proc.HasExited) {
+            # A grandchild can keep the pipe open after the program ended; do not wait for it forever.
+            if (-not $exitedAt) { $exitedAt = Get-Date } elseif (((Get-Date) - $exitedAt).TotalSeconds -ge 10) { break }
+        }
+        if ((Get-Date) -ge $deadline) { $timedOut = $true; break }
+    }
+    if (-not $timedOut) {
+        $left = [int][Math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
+        if (-not $proc.WaitForExit($left)) { $timedOut = $true }
+    }
+    if ($timedOut) { Stop-ProcessTree $proc }
+    $err = ''
+    if ($errTask.Wait(5000)) { $err = [string]$errTask.Result }
+    $code = if ($timedOut) { 124 } else { $proc.ExitCode }
+    if ($timedOut) { $err = "$FilePath timed out after $TimeoutSec s. $err" }
+    $proc.Dispose()
+    return [pscustomobject]@{ Out = ($out -join "`n"); Err = $err.TrimEnd(); Code = $code; TimedOut = $timedOut }
+}
+
+# Invoke-RestMethod has no timeout by default. PowerShell 7.4+ needs a second parameter for a response
+# that stalls after it started.
+function Get-HttpTimeoutParams([int]$Seconds = 30) {
+    $p = @{ TimeoutSec = $Seconds }
+    $c = Get-Command Invoke-RestMethod -ErrorAction SilentlyContinue
+    if ($c.Parameters -and $c.Parameters.ContainsKey('OperationTimeoutSeconds')) { $p.OperationTimeoutSeconds = $Seconds }
+    return $p
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Per-run settings
+
+function Get-RunTimeoutMinutes([string]$Value, [double]$Default = 60) {
+    $n = 0.0
+    $ok = [double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)
+    if ($ok -and $n -gt 0) { return $n }
+    return $Default
+}
+
+# `model-opus` / `model-sonnet` override the default (ANTHROPIC_MODEL) for one ticket. Both at once is a
+# mistake on the ticket: the default is used.
+function Get-TicketModel {
+    param([object[]]$Labels, [string]$Default)
+    $opus = @($Labels) -contains 'model-opus'
+    $sonnet = @($Labels) -contains 'model-sonnet'
+    if ($opus -and -not $sonnet) { return 'opus' }
+    if ($sonnet -and -not $opus) { return 'sonnet' }
+    return "$Default".Trim()
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Plan usage limit
+
+# "resets 5pm (Europe/Warsaw)" or "resets Dec 29, 5pm (Europe/Warsaw)" -> DateTimeOffset, else $null.
+function Get-ResetTimeFromText {
+    param([string]$Text, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    $rx = '(?i)resets\s+(?:(?<mon>[a-z]{3})\s+(?<day>\d{1,2}),?\s+(?:at\s+)?)?(?<h>\d{1,2})(?::(?<m>\d{2}))?\s*(?<ap>am|pm)\s*\((?<tz>[^)]+)\)'
+    if ($Text -notmatch $rx) { return $null }
+    $g = $Matches
+    try {
+        $tz = [TimeZoneInfo]::FindSystemTimeZoneById($g['tz'])
+        $hour = [int]$g['h'] % 12
+        if ($g['ap'] -eq 'pm') { $hour += 12 }
+        $today = [TimeZoneInfo]::ConvertTime($Now, $tz)
+        if ($g['mon']) {
+            $month = [datetime]::ParseExact($g['mon'], 'MMM', [Globalization.CultureInfo]::InvariantCulture).Month
+            $local = New-Object DateTime($today.Year, $month, [int]$g['day'], $hour, [int]$g['m'], 0)
+        } else {
+            $local = $today.Date.AddHours($hour).AddMinutes([int]$g['m'])
+        }
+        $utc = [DateTimeOffset][TimeZoneInfo]::ConvertTimeToUtc([DateTime]::SpecifyKind($local, 'Unspecified'), $tz)
+        if (-not $g['mon'] -and $utc -le $Now) { $utc = $utc.AddDays(1) }
+        if ($g['mon'] -and $utc -lt $Now.AddDays(-1)) { $utc = $utc.AddYears(1) }
+        return $utc
+    } catch { return $null }   # unknown time zone or impossible date
+}
+
+# $null unless a run failed because the plan's limit is reached. Otherwise { Until; Source; Message }.
+# $ResultEvent is the stream-json `result` event, $RateLimit the last `rate_limit_event.rate_limit_info`.
+function Get-UsageLimit {
+    param([object]$ResultEvent, [object]$RateLimit, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow, [int]$FallbackMinutes = 60)
+    if ($ResultEvent -and $ResultEvent.subtype -eq 'success' -and $ResultEvent.is_error -ne $true) { return $null }
+    $rejected = [bool]($RateLimit -and $RateLimit.status -eq 'rejected')
+    $text = if ($ResultEvent) { [string]$ResultEvent.result } else { '' }
+    $said = [bool]($ResultEvent -and $ResultEvent.is_error -eq $true -and
+        ("$($ResultEvent.api_error_status)" -eq '429' -or $text -match '(?i)(hit your [^\r\n]{0,40}limit|usage limit reached|out of extra usage)'))
+    if (-not ($rejected -or $said)) { return $null }
+
+    $until = $null
+    if ($rejected -and $RateLimit.resetsAt) { $until = [DateTimeOffset]::FromUnixTimeSeconds([long]$RateLimit.resetsAt) }
+    if (-not $until -and $text -match '(?i)usage limit reached\|(\d{9,11})') { $until = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]) }
+    if (-not $until) { $until = Get-ResetTimeFromText -Text $text -Now $Now }
+    $source = 'reset time given by the CLI'
+    # A time in the past, or further off than a weekly window, is not usable.
+    if (-not $until -or $until -le $Now -or $until -gt $Now.AddDays(8)) {
+        $until = $Now.AddMinutes($FallbackMinutes)
+        $source = "no usable reset time, waiting $FallbackMinutes min"
+    }
+    $message = if ($text) { $text } else { "rate limit rejected ($($RateLimit.rateLimitType))" }
+    return [pscustomobject]@{ Until = $until; Source = $source; Message = $message }
+}
+
+function Set-UsagePause {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][DateTimeOffset]$Until)
+    Set-Content -Path $Path -Value (@{ until = $Until.ToUnixTimeSeconds() } | ConvertTo-Json -Compress) -Encoding UTF8
+}
+
+# $null when there is no pause. Otherwise { Until; Active }; an expired pause file is removed.
+function Get-UsagePause {
+    param([Parameter(Mandatory = $true)][string]$Path, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    if (-not (Test-Path $Path)) { return $null }
+    try { $until = [DateTimeOffset]::FromUnixTimeSeconds([long](Get-Content $Path -Raw | ConvertFrom-Json).until) }
+    catch { Remove-Item $Path -Force; return $null }
+    $active = $until -gt $Now
+    if (-not $active) { Remove-Item $Path -Force }
+    return [pscustomobject]@{ Until = $until; Active = $active }
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Merge gate: what the implementation run reported, pinned to the PR head it left behind.
+
+# The last lines the dispatcher prompt asks for: LOCAL_TESTS: GREEN|RED, API_CONTRACT: UNCHANGED|CHANGED.
+function Get-RunReport([string]$Text) {
+    $tests = $null
+    $api = $null
+    if ($Text -match '(?m)^[\s*`]*LOCAL_TESTS:\s*GREEN[\s*`.]*\r?$') { $tests = 'GREEN' }
+    if ($Text -match '(?m)^[\s*`]*LOCAL_TESTS:\s*RED\b') { $tests = 'RED' }
+    if ($Text -match '(?m)^[\s*`]*API_CONTRACT:\s*(UNCHANGED|CHANGED)[\s*`.]*\r?$') { $api = $Matches[1].ToUpperInvariant() }
+    return [pscustomobject]@{ Tests = $tests; Api = $api }
+}
+
+function Read-MergeGates([string]$Path) {
+    $state = @{}
+    if (Test-Path $Path) {
+        try {
+            $obj = Get-Content $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($obj) { $obj.PSObject.Properties | ForEach-Object { $state[$_.Name] = $_.Value } }
+        } catch {}   # corrupt state = nothing is confirmed, so nothing is merged
+    }
+    return $state
+}
+
+# Records that the run left local tests green on $Sha. Without -Sha the record is removed.
+function Set-MergeGate {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$IssueKey, [string]$Sha, [string]$Api)
+    $state = Read-MergeGates $Path
+    if ($Sha) { $state[$IssueKey] = @{ sha = $Sha; api = $Api } } else { $state.Remove($IssueKey) }
+    Set-Content -Path $Path -Value ($state | ConvertTo-Json -Compress) -Encoding UTF8
+}
+
+function Get-MergeGate {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$IssueKey)
+    return (Read-MergeGates $Path)[$IssueKey]
+}
+
 # Docker preflight: the worker's builds/tests need a running Docker engine. Returns the server version,
 # or $null if the CLI is missing or the daemon is down (docker info exits non-zero).
 function Get-DockerServerVersion {
-    $ErrorActionPreference = 'Continue'
-    try {
-        $v = & docker info --format '{{.ServerVersion}}' 2>$null
-        if ($LASTEXITCODE -eq 0 -and $v) { return ([string]($v | Select-Object -First 1)).Trim() }
-    } catch {}   # docker not on PATH
+    $r = Invoke-NativeProcess -FilePath 'docker' -Arguments @('info', '--format', '{{.ServerVersion}}') -TimeoutSec 60
+    if ($r.Code -eq 0 -and $r.Out.Trim()) { return ($r.Out.Trim() -split "`n")[0].Trim() }
     return $null
 }
 
@@ -93,7 +315,8 @@ function Select-UnblockedIssue {
         $blocked = $false
         foreach ($b in (Get-IssueBlockers $issue.fields.labels)) {
             try {
-                $bi     = Invoke-RestMethod -Uri "$BaseUrl/rest/api/3/issue/${b}?fields=status" -Headers $Headers
+                $limit  = Get-HttpTimeoutParams
+                $bi     = Invoke-RestMethod -Uri "$BaseUrl/rest/api/3/issue/${b}?fields=status" -Headers $Headers @limit
                 $done   = $bi.fields.status.statusCategory.key -eq 'done'
                 $status = $bi.fields.status.name
             } catch {

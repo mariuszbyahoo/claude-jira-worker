@@ -84,27 +84,31 @@ function Reset-Gh {
     $script:MergeableSeq   = New-Object System.Collections.Generic.Queue[string]
     $script:MergeableLast  = 'MERGEABLE'
     $script:ChecksJson     = '[{"name":"Build solution + unit tests","state":"SUCCESS","bucket":"pass","link":"https://gh/run/1","workflow":"PR Build & Unit Tests"}]'
-    $script:ChecksAfterRebase = $null
     $script:MergeExit      = 0
     $script:GitCalls       = New-Object System.Collections.Generic.List[string]
     $script:HeadSeq        = New-Object System.Collections.Generic.Queue[string]
     $script:ClaudeCalls    = New-Object System.Collections.Generic.List[object]
-    $script:ClaudeResult   = 'REBASE_OK'
-    $script:Rebased        = $false
+    $script:ClaudeResult   = 'CONFLICT_OK'
+    $script:Branch         = $script:PrHead
+    $script:PrFiles        = @(@{ filename = 'src/Thing.cs'; patch = "@@ -1 +1 @@`n-a`n+b" })
+    $script:PrMeta         = @{ title = 'KAN-5: thing'; body = 'Body'; commits = @(@{ messageHeadline = 'KAN-5: thing'; messageBody = ''; authors = @(@{ email = 'a-developer' }) }) }
+    $script:OnChecks       = $null
 }
 function New-Res([string]$out = '', [int]$code = 0, [string]$err = '') { [pscustomobject]@{ Out = $out; Err = $err; Code = $code } }
 function Invoke-Gh {
     $line = $args -join ' '
     $script:GhCalls.Add($line)
     if ($line -like 'pr list*') { return New-Res $script:PrList }
+    if ($line -like 'api --paginate*/pulls/5/files*') { return New-Res (@($script:PrFiles | ForEach-Object { $_ | ConvertTo-Json -Compress }) -join "`n") }
+    if ($line -like 'pr view*title,body,commits') { return New-Res ($script:PrMeta | ConvertTo-Json -Compress -Depth 6) }
     if ($line -like 'pr view*') {
         $m = if ($script:MergeableSeq.Count) { $script:MergeableSeq.Dequeue() } else { $script:MergeableLast }
         $mc = if ($script:PrState -eq 'MERGED') { @{ oid = $script:MergeSha } } else { $null }
         return New-Res (@{ state = $script:PrState; mergeable = $m; headRefOid = $script:HeadSha; headRefName = $script:PrHead; baseRefName = $script:PrBase; url = 'https://gh/pr/5'; mergeCommit = $mc } | ConvertTo-Json -Compress)
     }
     if ($line -like 'pr checks*') {
-        $j = if ($script:Rebased -and $script:ChecksAfterRebase) { $script:ChecksAfterRebase } else { $script:ChecksJson }
-        return New-Res $j
+        if ($script:OnChecks) { & $script:OnChecks }
+        return New-Res $script:ChecksJson
     }
     if ($line -like 'pr merge*') {
         if ($script:MergeExit -eq 0) { $script:PrState = 'MERGED'; return New-Res '' } else { return New-Res '' 1 'Pull request is not mergeable' }
@@ -116,20 +120,24 @@ function Invoke-Git {
     $line = $args -join ' '
     $script:GitCalls.Add($line)
     if ($line -like '*remote get-url origin') { return New-Res 'https://github.com/owner/repo.git' }
-    if ($line -like '*rev-parse --abbrev-ref HEAD') { return New-Res $script:PrHead }
+    if ($line -like '*rev-parse --abbrev-ref HEAD') { return New-Res $script:Branch }
     if ($line -like '*rev-parse HEAD') { return New-Res $(if ($script:HeadSeq.Count) { $script:HeadSeq.Dequeue() } else { 'zzz' }) }
-    if ($line -like '* push *') { $script:Rebased = $true; $script:HeadSha = 'bbb222'; return New-Res '' }
+    if ($line -like '* checkout dev') { $script:Branch = 'dev' }
+    if ($line -like '* push *') { $script:HeadSha = 'bbb222' }
     return New-Res ''
 }
 function Invoke-HeadlessClaude {
-    param([string]$Prompt, [string]$RepoPath, [string]$Tag, [string[]]$ExtraDeniedTools)
-    $script:ClaudeCalls.Add([pscustomobject]@{ Tag = $Tag; Deny = ($ExtraDeniedTools -join ',') })
-    return [pscustomobject]@{ Failure = $null; Cost = 0; Jsonl = 'x.jsonl'; ResultText = $script:ClaudeResult }
+    param([string]$Prompt, [string]$RepoPath, [string]$Tag, [string[]]$ExtraDeniedTools, [string]$Model)
+    $script:ClaudeCalls.Add([pscustomobject]@{ Tag = $Tag; Deny = ($ExtraDeniedTools -join ','); Model = $Model; Prompt = $Prompt })
+    return [pscustomobject]@{ Failure = $null; UsageLimit = $null; Cost = 0; Jsonl = 'x.jsonl'; ResultText = $script:ClaudeResult }
 }
 function Wait-Seconds([int]$Seconds) { }
 
 function New-Pr { [pscustomobject]@{ IssueKey = 'KAN-5'; Number = 5; Url = 'https://gh/pr/5'; HeadRefName = $script:PrHead; HeadSha = 'aaa111'; Repo = 'owner/repo'; RepoPath = $tmp; RepoLabel = 'repo-api'; RequiredWorkflow = 'PR Build & Unit Tests' } }
-function Reset-All { Reset-Jira; Reset-Gh; Remove-Item (Join-Path $tmp '*.json') -ErrorAction SilentlyContinue }
+# By default the run that opened PR #5 reported green local tests on its head.
+$GateFile = Join-Path $tmp 'merge-gate.json'
+function Reset-All { Reset-Jira; Reset-Gh; Remove-Item (Join-Path $tmp '*.json') -ErrorAction SilentlyContinue; Set-MergeGate -Path $GateFile -IssueKey 'KAN-5' -Sha 'aaa111' -Api 'UNCHANGED' }
+function Merged { @($script:GhCalls | Where-Object { $_ -like 'pr merge*' }).Count }
 
 # ================================================================ 1. auth precheck
 Reset-All
@@ -152,11 +160,18 @@ Check 'open PRs: only feat/KAN-* heads, sorted by number' ((($prs | ForEach-Obje
 Check 'open PRs: gh asked for base dev, open, @me' ($script:GhCalls[0] -like 'pr list -R owner/repo --base dev --state open --author @me*') $script:GhCalls[0]
 Check 'open PRs: required workflow carried' ($prs[0].RequiredWorkflow -eq 'PR Build & Unit Tests')
 $p = Select-PendingPr -Prs $prs
-Check 'pending: blocked ticket skipped, oldest claude-done PR picked' ($p.IssueKey -eq 'KAN-5') "picked=$($p.IssueKey)"
+Check 'pending: blocked and parked PRs skipped, interrupted run picked' ($p.IssueKey -eq 'KAN-9') "picked=$($p.IssueKey)"
+$script:Tickets['KAN-5'].Status = 'In Progress'
+$p = Select-PendingPr -Prs $prs
+Check 'pending: claude-done not yet In Review is finished first' ($p.IssueKey -eq 'KAN-5') "picked=$($p.IssueKey)"
 $script:Tickets['KAN-5'].Labels = [System.Collections.Generic.List[string]]@('claude-question')
 $p = Select-PendingPr -Prs $prs
 Check 'pending: claude-todo + open PR (interrupted after PR) is pending too' ($p.IssueKey -eq 'KAN-9') "picked=$($p.IssueKey)"
 Check 'pending: none -> $null' ($null -eq (Select-PendingPr -Prs @()))
+$script:Tickets['KAN-9'].Status = 'Backlog'; $script:Tickets['KAN-9'].Cat = 'new'
+Check 'pending: claude-todo back in Backlog is left to the queue (resume)' ($null -eq (Select-PendingPr -Prs $prs))
+$script:Tickets['KAN-9'].Status = 'Done'; $script:Tickets['KAN-9'].Cat = 'done'
+Check 'pending: a closed ticket never gets its PR merged' ($null -eq (Select-PendingPr -Prs $prs))
 
 # ================================================================ 3. green -> merged + Done
 Reset-All
@@ -183,7 +198,7 @@ $script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-to
 $script:ChecksJson = '[{"name":"Build solution + unit tests","state":"FAILURE","bucket":"fail","link":"https://gh/run/77","workflow":"PR Build & Unit Tests"},{"name":"Integration","state":"SUCCESS","bucket":"pass","link":"x","workflow":"PR Build & Unit Tests"}]'
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
 Check 'red CI: outcome BLOCKED_CI' ($o -eq 'BLOCKED_CI') $o
-Check 'red CI: never merged' (@($script:GhCalls | Where-Object { $_ -like 'pr merge*' }).Count -eq 0)
+Check 'red CI: never merged' ((Merged) -eq 0)
 Check 'red CI: label claude-blocked, claude-todo gone' (($script:Tickets['KAN-5'].Labels -join ',') -eq 'claude-blocked') ($script:Tickets['KAN-5'].Labels -join ',')
 Check 'red CI: transition 41 (Blocked)' ((($script:Transitions | ForEach-Object { $_.Id }) -join ',') -eq '41')
 Check 'red CI: comment has failing run URL' (@($script:Comments | Where-Object { $_.Text -like '*https://gh/run/77*' }).Count -eq 1)
@@ -195,63 +210,163 @@ $script:ChecksJson = '[{"name":"b","state":"IN_PROGRESS","bucket":"pending","lin
 $saved = $CiTimeoutMinutes; $CiTimeoutMinutes = 0
 $o = Invoke-PrMergeFlow -Pr (New-Pr) -CiTimeoutFile (Join-Path $tmp 'ci.json')
 $CiTimeoutMinutes = $saved
-Check 'CI timeout: outcome CI_TIMEOUT, no merge, no transition' ($o -eq 'CI_TIMEOUT' -and $script:Transitions.Count -eq 0 -and -not ($script:GhCalls -like 'pr merge*')) $o
+Check 'CI timeout: outcome CI_TIMEOUT, no merge, no transition' ($o -eq 'CI_TIMEOUT' -and $script:Transitions.Count -eq 0 -and (Merged) -eq 0) $o
 
 # only another workflow reported so far -> still pending (required workflow must report)
 $v = Get-ChecksVerdict -Checks @([pscustomobject]@{ name = 'lint'; bucket = 'pass'; workflow = 'Other' }) -RequiredWorkflow 'PR Build & Unit Tests'
 Check 'checks: required workflow missing -> pending' ($v.Verdict -eq 'pending') $v.Verdict
 
-# ================================================================ 5. conflict -> exactly one rebase pass
+# ================================================================ 5. conflict -> exactly one conflict pass
 Reset-All
-$script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo')
+$script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo', 'model-sonnet')
 $script:MergeableSeq.Enqueue('UNKNOWN'); $script:MergeableSeq.Enqueue('CONFLICTING')
 $script:HeadSeq.Enqueue('aaa111'); $script:HeadSeq.Enqueue('bbb222')
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
 $push = @($script:GitCalls | Where-Object { $_ -like '* push *' })
-Check 'conflict: rebased once then MERGED' ($o -eq 'MERGED' -and $script:ClaudeCalls.Count -eq 1) "outcome=$o claude=$($script:ClaudeCalls.Count)"
-Check 'conflict: rebase run may not push or merge' ($script:ClaudeCalls[0].Deny -eq 'Bash(git push:*),Bash(gh pr merge:*)') $script:ClaudeCalls[0].Deny
-Check 'conflict: only push is force-with-lease to the feature branch' ($push.Count -eq 1 -and $push[0] -like '*push --force-with-lease=refs/heads/feat/KAN-5-thing:aaa111 origin HEAD:refs/heads/feat/KAN-5-thing') ($push -join ' | ')
-Check 'conflict: merge pinned to the rebased head' (@($script:GhCalls | Where-Object { $_ -like 'pr merge*--match-head-commit bbb222' }).Count -eq 1)
+Check 'conflict: resolved once then MERGED' ($o -eq 'MERGED' -and $script:ClaudeCalls.Count -eq 1) "outcome=$o claude=$($script:ClaudeCalls.Count)"
+Check 'conflict: the run may not push or merge' ($script:ClaudeCalls[0].Deny -eq 'Bash(git push:*),Bash(gh pr merge:*)') $script:ClaudeCalls[0].Deny
+Check 'conflict: one normal push to the feature branch, nothing forced' ($push.Count -eq 1 -and $push[0] -like '*push origin HEAD:refs/heads/feat/KAN-5-thing' -and -not ($script:GitCalls -match '--force|\s-f\b|\+HEAD')) ($push -join ' | ')
+Check 'conflict: merges dev in, no rebase' ($script:ClaudeCalls[0].Prompt -match 'git merge --no-edit origin/dev' -and $script:ClaudeCalls[0].Prompt -notmatch 'git rebase')
+Check 'conflict: merge pinned to the new head' (@($script:GhCalls | Where-Object { $_ -like 'pr merge*--match-head-commit bbb222' }).Count -eq 1)
+Check 'conflict: ticket model label applies to the conflict pass' ($script:ClaudeCalls[0].Model -eq 'sonnet') $script:ClaudeCalls[0].Model
 
-# second conflict after the rebase pass -> blocked, still only one claude call
+# second conflict after the pass -> blocked, still only one claude call
 Reset-All
 $script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo')
 $script:MergeableLast = 'CONFLICTING'
 $script:HeadSeq.Enqueue('aaa111'); $script:HeadSeq.Enqueue('bbb222')
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
-Check 'conflict twice: BLOCKED_CONFLICT after a single rebase pass' ($o -eq 'BLOCKED_CONFLICT' -and $script:ClaudeCalls.Count -eq 1) "outcome=$o claude=$($script:ClaudeCalls.Count)"
+Check 'conflict twice: BLOCKED_CONFLICT after a single pass' ($o -eq 'BLOCKED_CONFLICT' -and $script:ClaudeCalls.Count -eq 1) "outcome=$o claude=$($script:ClaudeCalls.Count)"
 Check 'conflict twice: claude-blocked + transition 41' ($script:Tickets['KAN-5'].Labels.Contains('claude-blocked') -and (($script:Transitions | ForEach-Object { $_.Id }) -join ',') -eq '41')
 
-# rebase pass gives up -> blocked, nothing pushed
+# conflict pass gives up -> blocked, nothing pushed, clone back on dev
 Reset-All
 $script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo')
-$script:MergeableLast = 'CONFLICTING'; $script:ClaudeResult = "tried`nREBASE_FAILED: tests red"
+$script:MergeableLast = 'CONFLICTING'; $script:ClaudeResult = "tried`nCONFLICT_FAILED: tests red"
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
-Check 'rebase gave up: BLOCKED_CONFLICT, no push' ($o -eq 'BLOCKED_CONFLICT' -and -not ($script:GitCalls -like '* push *')) $o
-Check 'rebase gave up: reason in the Jira comment' (@($script:Comments | Where-Object { $_.Text -like '*tests red*' }).Count -eq 1)
+Check 'conflict gave up: BLOCKED_CONFLICT, no push' ($o -eq 'BLOCKED_CONFLICT' -and -not ($script:GitCalls -like '* push *')) $o
+Check 'conflict gave up: reason in the Jira comment' (@($script:Comments | Where-Object { $_.Text -like '*tests red*' }).Count -eq 1)
+Check 'conflict gave up: clone returned to dev' ($script:Branch -eq 'dev') $script:Branch
 
 # ================================================================ 6. human-review -> stops at review
 Reset-All
 $script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo', 'human-review')
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
 Check 'human-review: outcome REVIEW' ($o -eq 'REVIEW') $o
-Check 'human-review: not merged' (@($script:GhCalls | Where-Object { $_ -like 'pr merge*' }).Count -eq 0)
+Check 'human-review: not merged' ((Merged) -eq 0)
 Check 'human-review: transition 2 (In Review) + claude-done' ((($script:Transitions | ForEach-Object { $_.Id }) -join ',') -eq '2' -and $script:Tickets['KAN-5'].Labels.Contains('claude-done') -and -not $script:Tickets['KAN-5'].Labels.Contains('claude-todo'))
 $c = $script:Comments.Count
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
 Check 'human-review: next run is idempotent (no 2nd transition/comment)' ($o -eq 'REVIEW' -and $script:Transitions.Count -eq 1 -and $script:Comments.Count -eq $c)
+
+# ================================================================ 6b. merge gate (green CI is not enough)
+function Run-Gated([string[]]$labels = @('claude-todo'), [scriptblock]$setup = $null) {
+    Reset-All
+    $script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' $labels
+    if ($setup) { . $setup }
+    return (Invoke-PrMergeFlow -Pr (New-Pr))
+}
+function Check-Parked([string]$name, [string]$outcome, [string]$reason) {
+    $t = $script:Tickets['KAN-5']
+    $said = @($script:Comments | Where-Object { $_.Text -like "*$reason*" }).Count
+    Check $name ($outcome -eq 'REVIEW' -and (Merged) -eq 0 -and $t.Status -eq 'In Review' -and $t.Labels.Contains('claude-done') -and $said -eq 1) "outcome=$outcome merges=$(Merged) status=$($t.Status) comment=$said"
+}
+
+$o = Run-Gated @('claude-todo', 'no-auto-merge')
+Check-Parked 'no-auto-merge: parked, never merged' $o 'label no-auto-merge'
+$o = Run-Gated @('claude-todo') { $script:OnChecks = { $script:Tickets['KAN-5'].Labels.Add('no-auto-merge') } }
+Check-Parked 'no-auto-merge added while CI was running still counts' $o 'label no-auto-merge'
+
+$cases = @(
+    @('migration (EF Core folder)', 'MyHub.VideoHosting.DAL/Migrations/20261226_Add.cs', 'database migration'),
+    @('migration (sql file)',       'deploy/initdb/01.sql',                              'database migration'),
+    @('API contract folder',        'MyHub.VideoHosting.DTOs/Contract/page-texts.json',  'public API contract change'),
+    @('API docs',                   'docs/api/endpoints/Users.md',                       'public API contract change'),
+    @('deployment file',            'deploy/docker-compose.yml',                         'deployment or server files'),
+    @('provisioning script',        'provisioning/box/backup/cc-backup.sh',              'deployment or server files'),
+    @('workflow',                   '.github/workflows/deploy.yml',                      'CI or deployment workflow')
+)
+foreach ($c in $cases) {
+    $file = $c[1]
+    $o = Run-Gated @('claude-todo') { $script:PrFiles = @(@{ filename = $file; patch = '+x' }) }
+    Check-Parked "never merged: $($c[0])" $o $c[2]
+}
+$o = Run-Gated @('claude-todo') { $script:PrFiles = @(@{ filename = 'x/Old.cs'; previous_filename = 'DAL/Migrations/Old.cs'; patch = '' }) }
+Check-Parked 'never merged: migration moved away (previous name)' $o 'database migration'
+$o = Run-Gated @('claude-todo') { $script:PrFiles = @(@{ filename = 'deploy/CLAUDE.md'; patch = '+a fact' }) }
+Check 'markdown under deploy/ is not a server change -> merged' ($o -eq 'MERGED') $o
+$o = Run-Gated @('claude-todo') { $script:PrFiles = @(@{ filename = 'e2e/local-fixture.sql'; patch = '+insert' }) }
+Check 'sql test data under e2e/ is not a migration -> merged' ($o -eq 'MERGED') $o
+$o = Run-Gated @('claude-todo') { $script:PrFiles = @(@{ filename = 'X.Tests/Migrations/20261226_Add.cs'; patch = '+x' }) }
+Check-Parked 'never merged: a Migrations folder, even under tests' $o 'database migration'
+
+function Coverage-Patch([string]$old, [string]$new) { @(@{ filename = 'test-coverage-thresholds.json'; patch = "@@ -3 +3 @@`n-    `"minimum`": $old,`n+    `"minimum`": $new," }) }
+$o = Run-Gated @('claude-todo') { $script:PrFiles = Coverage-Patch '86' '85' }
+Check-Parked 'never merged: coverage threshold lowered' $o 'coverage threshold lowered'
+$o = Run-Gated @('claude-todo') { $script:PrFiles = Coverage-Patch '86' '87' }
+Check 'coverage threshold raised -> merged' ($o -eq 'MERGED') $o
+
+$o = Run-Gated @('claude-todo') { $script:PrFiles = @(@{ filename = 'a.md'; patch = '+Generated with [Claude Code](x)' }) }
+Check-Parked 'never merged: AI attribution added in a file' $o 'AI attribution added'
+$o = Run-Gated @('claude-todo') { $script:PrFiles = @(@{ filename = 'a.md'; patch = "-Generated with [Claude Code](x)`n+clean" }) }
+Check 'removing an attribution line -> merged' ($o -eq 'MERGED') $o
+$o = Run-Gated @('claude-todo') { $script:PrMeta.commits[0].messageBody = ('Co-Authored-By: Claude <noreply' + '@anthropic.com>') }
+Check-Parked 'never merged: co-author trailer on a commit' $o 'AI attribution in the PR'
+$o = Run-Gated @('claude-todo') { $script:PrMeta.body = 'Generated with [Claude Code](https://claude.com/claude-code)' }
+Check-Parked 'never merged: PR body footer' $o 'AI attribution in the PR'
+$o = Run-Gated @('claude-todo') { $script:PrMeta.commits[0].messageHeadline = 'KAN-5: thing [skip ci]' }
+Check-Parked 'never merged: [skip ci]' $o 'skip ci'
+$o = Run-Gated @('claude-todo') { Set-MergeGate -Path $GateFile -IssueKey 'KAN-5' -Sha 'aaa111' -Api 'CHANGED' }
+Check-Parked 'never merged: the run reports an API contract change' $o 'public API contract change'
+
+$o = Run-Gated @('claude-todo') { Set-MergeGate -Path $GateFile -IssueKey 'KAN-5' }
+Check 'no green local tests reported -> BLOCKED_TESTS, not merged' ($o -eq 'BLOCKED_TESTS' -and (Merged) -eq 0 -and $script:Tickets['KAN-5'].Labels.Contains('claude-blocked')) "outcome=$o"
+$o = Run-Gated @('claude-todo') { $script:HeadSha = 'ccc333' }
+Check 'commits after the tested head -> BLOCKED_TESTS' ($o -eq 'BLOCKED_TESTS' -and (Merged) -eq 0) "outcome=$o"
+
+Reset-All
+$script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo')
+$realBlockers = ${function:Get-PrContentBlockers}
+function Get-PrContentBlockers($Pr) { throw 'gh api failed' }
+$o = Invoke-PrMergeFlow -Pr (New-Pr)
+Check 'unreadable PR content -> ERROR, not merged' ($o -eq 'ERROR' -and (Merged) -eq 0) "outcome=$o"
+${function:Get-PrContentBlockers} = $realBlockers
+
+# ================================================================ 6c. a parked PR does not stop the queue
+Reset-All
+$script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo', 'human-review')
+$pr = New-Pr
+Check 'queue: the interrupted human-review PR is pending first' ((Select-PendingPr -Prs @($pr)).IssueKey -eq 'KAN-5')
+$o = Invoke-PrMergeFlow -Pr $pr
+Check 'queue: after parking, nothing is pending' ($o -eq 'REVIEW' -and $null -eq (Select-PendingPr -Prs @($pr)))
+function Invoke-RestMethod {
+    param([string]$Uri, [hashtable]$Headers)
+    $null = $Uri -match '/issue/(KAN-\d+)\?'
+    $t = $script:Tickets[$Matches[1]]
+    return [pscustomobject]@{ fields = [pscustomobject]@{ status = [pscustomobject]@{ name = $t.Status; statusCategory = [pscustomobject]@{ key = $t.Cat } } } }
+}
+$queue = @(
+    [pscustomobject]@{ key = 'KAN-6'; fields = [pscustomobject]@{ labels = @('claude-todo', 'blocked-by-KAN-5') } },
+    [pscustomobject]@{ key = 'KAN-8'; fields = [pscustomobject]@{ labels = @('claude-todo') } }
+)
+$next = Select-UnblockedIssue -Issues $queue -Headers @{} -BaseUrl 'https://x.test'
+Check 'queue: the ticket blocked-by the parked one waits, the next one is taken' ($next.key -eq 'KAN-8') "picked=$($next.key)"
+$script:Tickets['KAN-5'].Status = 'Done'; $script:Tickets['KAN-5'].Cat = 'done'
+$next = Select-UnblockedIssue -Issues $queue -Headers @{} -BaseUrl 'https://x.test'
+Check 'queue: once a human merged it (Done), the dependent ticket is taken' ($next.key -eq 'KAN-6') "picked=$($next.key)"
+Remove-Item function:Invoke-RestMethod
 
 # ================================================================ guards
 Reset-All
 $script:Tickets['KAN-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo')
 $script:PrBase = 'master'
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
-Check 'guard: PR into master is refused, nothing merged' ($o -eq 'REFUSED' -and -not ($script:GhCalls -like 'pr merge*')) $o
+Check 'guard: PR into master is refused, nothing merged' ($o -eq 'REFUSED' -and (Merged) -eq 0) $o
 Reset-All
 $script:Tickets['KAN-5'] = New-Ticket 'In Review' 'indeterminate' @('claude-done')
 $script:PrState = 'MERGED'
 $o = Invoke-PrMergeFlow -Pr (New-Pr)
-Check 'human merged first: ALREADY_MERGED -> Done, no merge call' ($o -eq 'ALREADY_MERGED' -and $script:Tickets['KAN-5'].Status -eq 'Done' -and -not ($script:GhCalls -like 'pr merge*')) $o
+Check 'human merged first: ALREADY_MERGED -> Done, no merge call' ($o -eq 'ALREADY_MERGED' -and $script:Tickets['KAN-5'].Status -eq 'Done' -and (Merged) -eq 0) $o
 
 # ================================================================ 7. stale In Progress recovery
 Reset-All
@@ -288,14 +403,14 @@ foreach ($f in @('run.ps1', 'worker-flow.ps1', 'worker-lib.ps1', 'dispatcher-pro
     Check "${f}: no hardcoded Jira site" ((Get-Content (Join-Path $root $f) -Raw) -notmatch 'https?://[\w-]+\.atlassian\.net')
 }
 
-# ================================================================ run.ps1 wiring (static: run.ps1 needs HOME paths + env.ps1)
+# ================================================================ run.ps1 wiring (static; Test-Unattended.ps1 runs it for real)
 $src = Get-Content (Join-Path $root 'run.ps1') -Raw
 function Pos([string]$needle) { $src.IndexOf($needle) }
 Check 'run.ps1: auth precheck before the queue search'      ((Pos 'Test-JiraAuth') -gt 0 -and (Pos 'Test-JiraAuth') -lt (Pos "labels = claude-todo AND status = Backlog"))
 Check 'run.ps1: JIRA_SITE_INVALID stops the run'             ($src -match 'JIRA_SITE_INVALID')
 Check 'run.ps1: JIRA_AUTH_FAILED on 401'                     ($src -match 'JIRA_AUTH_FAILED')
 Check 'run.ps1: stale recovery + pending PR before the search' ((Pos 'Invoke-StaleRecovery -OpenPrs') -lt (Pos 'Select-PendingPr') -and (Pos 'Select-PendingPr') -lt (Pos "labels = claude-todo AND status = Backlog"))
-Check 'run.ps1: pending PR handled -> exit before new ticket' ($src -match '(?s)if \(\$pending\) \{.*?Invoke-PrMergeFlow.*?exit 0')
+Check 'run.ps1: only a parked PR lets the run go on to the queue' ($src -match '(?s)Invoke-PrMergeFlow -Pr \$pending.*?if \(\$outcome -ne ''REVIEW''\) \{ exit 0 \}')
 Check 'run.ps1: dev fast-forwarded before the claude run'    ((Pos 'Sync-DevBranch $repoPath') -gt 0 -and (Pos 'Sync-DevBranch $repoPath') -lt (Pos 'Invoke-HeadlessClaude -Prompt $prompt'))
 Check 'run.ps1: lock, docker, rotation, strict MCP kept'     ($src -match 'Enter-WorkerLock' -and $src -match 'DOCKER_UNAVAILABLE' -and $src -match 'Invoke-WorkerLogRotation' -and (Get-Content (Join-Path $root 'worker-flow.ps1') -Raw) -match '--strict-mcp-config')
 Check 'prompt: Claude no longer transitions after the PR'    ((Get-Content (Join-Path $root 'dispatcher-prompt.md') -Raw) -match 'do NOT transition the issue and do NOT change its labels once the PR exists')

@@ -83,11 +83,14 @@ Check 'all blocked -> none eligible'             ($null -eq $r.Picked) "picked=$
 $r = Run-Gate @()
 Check 'empty candidate list -> none'             ($null -eq $r.Picked) ''
 
-# ---- docker mock ----
-function docker {
-    if ($script:DockerMode -eq 'up')   { $global:LASTEXITCODE = 0; return '27.3.1' }
-    if ($script:DockerMode -eq 'down') { $global:LASTEXITCODE = 1; return $null }
-    if ($script:DockerMode -eq 'missing') { throw [System.Management.Automation.CommandNotFoundException]::new("docker") }
+# ---- docker mock (docker is called through Invoke-NativeProcess, which bounds it in time) ----
+function Invoke-NativeProcess {
+    param([string]$FilePath, [object[]]$Arguments, [double]$TimeoutSec)
+    switch ($script:DockerMode) {
+        'up'      { return [pscustomobject]@{ Out = '27.3.1'; Err = ''; Code = 0 } }
+        'down'    { return [pscustomobject]@{ Out = ''; Err = 'Cannot connect'; Code = 1 } }
+        'missing' { return [pscustomobject]@{ Out = ''; Err = 'docker not found on PATH'; Code = 127 } }
+    }
 }
 $script:DockerMode = 'up';      $v = Get-DockerServerVersion
 Check 'docker up -> server version'              ($v -eq '27.3.1') "v=$v"

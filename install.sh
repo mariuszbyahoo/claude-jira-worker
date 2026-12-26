@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # macOS install for claude-jira-worker. Copies the worker into ~/.claude-worker, renders the launchd
-# template into ~/Library/LaunchAgents, and PRINTS the launchctl command - it never loads the job.
+# template into ~/Library/LaunchAgents, and PRINTS the launchctl commands - it never loads the job.
 # env.ps1 (Jira token) is not touched: create it yourself from env.ps1.example.
 set -euo pipefail
 
@@ -17,7 +17,8 @@ if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN/node" ]; then
 fi
 
 mkdir -p "$WORKER/logs" "$HOME/Library/LaunchAgents"
-cp "$REPO/run.ps1" "$REPO/worker-lib.ps1" "$REPO/worker-flow.ps1" "$REPO/dispatcher-prompt.md" "$REPO/worker-mcp.json" "$WORKER/"
+cp "$REPO/run.ps1" "$REPO/worker-lib.ps1" "$REPO/worker-flow.ps1" "$REPO/worker-loop.sh" \
+   "$REPO/dispatcher-prompt.md" "$REPO/worker-mcp.json" "$REPO/worker-settings.json" "$WORKER/"
 
 sed -e "s|__HOME__|$HOME|g" -e "s|__NODE_BIN__|$NODE_BIN|g" \
     "$REPO/launchd/$LABEL.plist.template" > "$PLIST"
@@ -25,7 +26,9 @@ plutil -lint "$PLIST"
 
 echo "Installed to $WORKER, agent rendered to $PLIST (Node: $NODE_BIN)."
 [ -f "$WORKER/env.ps1" ] || echo "Missing: $WORKER/env.ps1 - create it from env.ps1.example before loading the job."
-echo "To start the 3-minute schedule, run:"
-echo "  launchctl bootstrap gui/$(id -u) \"$PLIST\""
-echo "To stop it:"
-echo "  launchctl bootout gui/$(id -u)/$LABEL"
+echo "Start (runs a tick at once, then every 3 minutes):"
+echo "  launchctl enable gui/$(id -u)/$LABEL && launchctl bootstrap gui/$(id -u) \"$PLIST\""
+echo "Restart a loaded job:"
+echo "  launchctl kickstart -k gui/$(id -u)/$LABEL"
+echo "Stop, and stay stopped after the next login:"
+echo "  launchctl bootout gui/$(id -u)/$LABEL; launchctl disable gui/$(id -u)/$LABEL"

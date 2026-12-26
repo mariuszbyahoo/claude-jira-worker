@@ -14,7 +14,7 @@
 - Keep unit tests fast, deterministic, and 100% offline (mock `Invoke-Jira`, `Invoke-Gh`, `Invoke-Git`, `Invoke-HeadlessClaude`, `Invoke-RestMethod`, `docker`, and `Wait-Seconds`).
 - **PowerShell 5.1 compatibility guardrails:**
   - Keep `worker-lib.ps1`, `worker-flow.ps1`, and `tests/*.ps1` **ASCII-only** (PowerShell 5.1 decodes BOM-less `.ps1` files using the ANSI codepage).
-  - Always read UTF-8 files with `-Encoding UTF8` (`Get-Content ... -Encoding UTF8`) and deliver prompts to native processes on **stdin** (`Set-WorkerUtf8`), never via argv.
+  - Always read UTF-8 files with `-Encoding UTF8` (`Get-Content ... -Encoding UTF8`) and deliver prompts to native processes on **stdin** (`Invoke-NativeProcess -InputText`), never via argv.
 
 ## System Reference Maintenance Policy
 - `docs/SYSTEM_REFERENCE.md` (gitignored, local-only) is the single source of truth documenting 100% of scripts, functions, parameters, Jira workflow transitions/labels, runtime paths, launchd/Task Scheduler templates, and tests in `claude-jira-worker`.

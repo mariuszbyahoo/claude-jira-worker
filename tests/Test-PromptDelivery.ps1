@@ -82,7 +82,8 @@ public static class Recv {
     $oldReadOk = $oldRead.Contains($EmDash)
     Write-Host "OLD Get-Content without -Encoding -> em-dash present=$oldReadOk"
 
-    # 4. NEW: exactly what run.ps1 does now - Set-WorkerUtf8, then pipe on stdin
+    # 4. NEW: stdin instead of argv (Set-WorkerUtf8 + pipe). run.ps1 now writes stdin itself through
+    #    Invoke-NativeProcess; Test-Unattended.ps1 covers that path.
     Set-WorkerUtf8
     $r3 = Parse ($prompt | & $recv)
     Write-Host "NEW stdin + UTF-8 -> received $($r3.len)/$($prompt.Length) chars, argc=$($r3.argc), em-dash=$($r3.emdash), l-stroke=$($r3.pl), ends with: ...$($r3.tail)"

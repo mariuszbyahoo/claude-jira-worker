@@ -1,20 +1,22 @@
-﻿﻿# claude-jira-worker v9 (Windows PowerShell 5.1 / pwsh 7 on macOS) - strictly sequential tickets
-# One run = one ticket, finished all the way into dev before the next one starts:
-#   1. an open worker PR into dev for a claude-done/claude-todo KAN ticket is handled FIRST (step 4);
-#      no new ticket is picked while one is unmerged;
+﻿# claude-jira-worker v10 (Windows PowerShell 5.1 / pwsh 7 on macOS) - strictly sequential tickets
+# One run = at most one new ticket:
+#   0. nothing runs while the plan's usage limit is in effect (logs/usage-limit.json);
+#   1. an open worker PR into dev whose run was cut off before the merge step is handled FIRST; a PR
+#      parked for a human (In Review) does not hold the queue;
 #   2. otherwise the next unblocked claude-todo ticket is implemented by a headless `claude -p` run,
-#      branched from a freshly pulled dev; Claude opens the PR and comments, but no longer transitions;
-#   3. run.ps1 then waits for CI, does at most one Claude rebase pass on conflict, and merges the PR into
-#      dev (merge commit) and moves the ticket to Done - or stops at In Review for `human-review`.
+#      branched from a freshly pulled dev; Claude opens the PR and comments, but does not transition;
+#   3. run.ps1 then waits for CI, does at most one Claude conflict pass, applies the merge gate and either
+#      merges the PR into dev (merge commit, ticket to Done) or parks / blocks it.
 # All status transitions after the PR exists are made here (worker-flow.ps1), never by the model.
+# A run that times out or fails has its work saved to logs/ and its clone reset to a clean dev.
 # Requirements: claude CLI, gh CLI (logged in), git, Docker engine.
-# Scheduling: Windows Task Scheduler -> run-hidden.vbs; macOS launchd -> launchd/ (see install.sh).
+# Scheduling: Windows Task Scheduler -> run-hidden.vbs; macOS launchd -> worker-loop.sh (see install.sh).
 #
 # Epic tickets (`epic:<name>`) keep the v8 milestone-branch flow: PR into epic/<name>, Claude merges and
 # transitions itself. The sequential dev-merge step does not apply to them.
 #
-# -KeepOpen: pause at the very end so a manually started window can be read. OFF by default - the
-# 3-min scheduled task (run-hidden.vbs / the launchd agent) must never block.
+# -KeepOpen: pause at the very end so a manually started window can be read. OFF by default - a
+# scheduled run must never block.
 
 param([switch]$KeepOpen)
 
@@ -29,6 +31,8 @@ $script:WorkerLogDir = $LogDir
 $NoProgressFile  = Join-Path $LogDir "no-progress.json"
 $NoProgressLimit = 3
 $CiTimeoutFile   = Join-Path $LogDir "ci-timeout.json"
+$UsagePauseFile  = Join-Path $LogDir "usage-limit.json"
+$MergeGateFile   = Join-Path $LogDir "merge-gate.json"
 
 function Wait-KeepOpen {
     if ($KeepOpen) { Read-Host "[worker] -KeepOpen: press Enter to close" | Out-Null }
@@ -57,18 +61,27 @@ $RequiredWorkflows = @{
     "repo-lustworld" = "PR Build & Test"
 }
 
-# Isolation for the headless claude call: no Cloudflare/prod tooling, no remote shells, and no MCP
-# servers except those in worker-mcp.json (empty), so no user-level MCP servers load. The deny list is a
-# guard rail, not a sandbox - the real boundary is that the worker machine holds no Cloudflare credentials.
+# Isolation for the headless claude call: no Cloudflare/prod tooling, no remote shells, no merge or push
+# to a protected branch, no force-push, and no MCP servers except those in worker-mcp.json (empty). The
+# deny list is a guard rail, not a sandbox: it matches command text, so a differently written command can
+# pass it. The real boundary is that the worker machine holds no Cloudflare credentials.
 $script:WorkerDeniedTools = @(
     "Bash(wrangler:*)", "Bash(npx wrangler:*)", "Bash(cf:*)",
     "Bash(curl:*api.cloudflare.com*)", "Bash(ssh:*)", "Bash(scp:*)",
-    "Bash(gh workflow run:*)"
+    "Bash(gh workflow run:*)", "Bash(gh api *merge*)", "Bash(stripe:*)",
+    "Bash(git push --force*)", "Bash(git push * --force*)", "Bash(git push -f*)", "Bash(git push * -f*)",
+    "Bash(git push * dev)", "Bash(git push * main)", "Bash(git push * master)",
+    "Bash(git push * *:dev)", "Bash(git push * *:main)", "Bash(git push * *:master)"
 )
 $script:McpConfig = Join-Path $WorkerDir "worker-mcp.json"
 if (-not (Test-Path $script:McpConfig)) {
     # Not copied over (e.g. an existing Windows install): write the same empty config the repo ships.
     [IO.File]::WriteAllText($script:McpConfig, '{ "mcpServers": {} }' + "`n", $WorkerUtf8)
+}
+# Turns off Claude Code's commit trailer and PR footer for worker runs.
+$script:ClaudeSettings = Join-Path $WorkerDir "worker-settings.json"
+if (-not (Test-Path $script:ClaudeSettings)) {
+    [IO.File]::WriteAllText($script:ClaudeSettings, '{ "attribution": { "commit": "", "pr": "", "sessionUrl": false }, "includeCoAuthoredBy": false }' + "`n", $WorkerUtf8)
 }
 
 # Single instance: exclusive lock file instead of a named mutex (named mutexes are emulated on macOS).
@@ -80,10 +93,17 @@ try {
     # macOS: launchd never rotates StandardOut/ErrorPath. Done under the lock so two ticks never race it.
     if ($IsMacOS) { Invoke-WorkerLogRotation -LogDir $LogDir }
 
+    # The plan's usage limit: no ticket, no Jira call, until the reset time.
+    $pause = Get-UsagePause -Path $UsagePauseFile
+    if ($pause) {
+        if ($pause.Active) { Write-Host "[worker] usage limit: paused until $($pause.Until.ToLocalTime().ToString('yyyy-MM-dd HH:mm zzz'))"; exit 0 }
+        Write-WorkerLog "USAGE_LIMIT_OVER: reset time reached, taking tickets again" 'Cyan'
+    }
+
     . (Join-Path $WorkerDir "env.ps1")
 
     # Docker preflight, every run, before any Jira call: with the engine down the build/tests would fail
-    # and the ticket would be burned. Exit 0 untouched - the 3-min scheduler simply retries later.
+    # and the ticket would be burned. Exit 0 untouched - the scheduler simply retries later.
     $dockerVersion = Get-DockerServerVersion
     if (-not $dockerVersion) {
         Write-Host "[worker] DOCKER_UNAVAILABLE: 'docker info' failed - start Docker Desktop. No Jira issue touched; retry next tick." -ForegroundColor Red
@@ -121,13 +141,16 @@ try {
         Write-WorkerLog "STALE_RECOVERY_FAILED: $($_.Exception.Message)" 'Red'
     }
 
-    # Step 1: an unmerged worker PR always goes first. Nothing new is picked in this run.
-    try { $pending = Select-PendingPr -Prs $openPrs } catch { exit 1 }
-    if ($pending) {
+    # Step 1: an unfinished worker PR goes first. One that gets parked for a human does not hold the queue.
+    $handled = @()
+    while ($true) {
+        try { $pending = Select-PendingPr -Prs @($openPrs | Where-Object { $handled -notcontains $_.Url }) } catch { exit 1 }
+        if (-not $pending) { break }
         Write-WorkerLog "$($pending.IssueKey) PENDING PR #$($pending.Number) ($($pending.Repo)) - finishing it before any new ticket" 'Cyan'
         $outcome = Invoke-PrMergeFlow -Pr $pending -CiTimeoutFile $CiTimeoutFile
         Write-WorkerLog "$($pending.IssueKey) MERGE_STEP outcome=$outcome" 'Cyan'
-        exit 0
+        if ($outcome -ne 'REVIEW') { exit 0 }
+        $handled += $pending.Url
     }
 
     $jql  = [uri]::EscapeDataString('project = KAN AND labels = claude-todo AND status = Backlog ORDER BY priority DESC, created ASC')
@@ -143,18 +166,19 @@ try {
     $issue = Select-UnblockedIssue -Issues @($resp.issues) -Headers $headers -BaseUrl $JiraBaseUrl
     if (-not $issue) { Write-Host "[worker] kolejka pusta (all blocked)"; exit 0 }
     $issueKey  = $issue.key
-    $repoLabel = ($issue.fields.labels | Where-Object { $_ -like "repo-*" } | Select-Object -First 1)
+    $labels    = @($issue.fields.labels)
+    $repoLabel = ($labels | Where-Object { $_ -like "repo-*" } | Select-Object -First 1)
     if (-not $repoLabel) { $repoLabel = $DefaultRepoLabel }
 
     # v8: opt-in milestone-branch flow. `epic:<name>` -> integration branch `epic/<name>`; the ticket is
-    # auto-merged into it unless `no-auto-merge` is also present (migration/irreversible => human merge).
-    $epicLabel  = ($issue.fields.labels | Where-Object { $_ -like "epic:*" } | Select-Object -First 1)
+    # auto-merged into it unless `no-auto-merge` or `human-review` is present.
+    $epicLabel  = ($labels | Where-Object { $_ -like "epic:*" } | Select-Object -First 1)
     $epicBranch = if ($epicLabel) { "epic/" + $epicLabel.Substring(5) } else { $null }
-    $autoMerge  = [bool]($epicBranch -and -not ($issue.fields.labels -contains "no-auto-merge"))
+    $autoMerge  = [bool]($epicBranch -and $labels -notcontains "no-auto-merge" -and $labels -notcontains "human-review")
 
     $repoPath  = $RepoMap[$repoLabel]
     if (-not $repoPath -or -not (Test-Path (Join-Path $repoPath ".git"))) {
-        Write-Host "[worker] $issueKey SKIPPED: label '$repoLabel', brak klona '$repoPath'" -ForegroundColor Red
+        Write-Host "[worker] $issueKey SKIPPED: label '$repoLabel', no clone at '$repoPath'" -ForegroundColor Red
         Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED: unknown repo label '$repoLabel' or missing clone at '$repoPath'"
         if ($repoPath) {
             Set-TicketBlocked $issueKey "clone missing at $repoPath for label $repoLabel - clone it on the worker machine and re-queue"
@@ -165,11 +189,12 @@ try {
         exit 1
     }
 
-    # darmowy pre-check: brudne drzewo => skip bez odpalania claude (chroni przed petla BLOCKED)
-    $dirty = (git -C $repoPath status --porcelain) | Where-Object { $_ -notmatch 'gource\.ppm|myhub-history\.mp4' }
-    if ($dirty) {
-        Write-Host "[worker] $issueKey SKIPPED: dirty working tree in $repoPath ($(@($dirty).Count) entries) - clean it (commit/stash) and re-enable" -ForegroundColor Red
-        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED dirty tree ($(@($dirty).Count) entries)"
+    # Free pre-check: a dirty tree is a human's work in progress; do not start claude, do not touch it.
+    $status = Invoke-Git -C $repoPath status --porcelain
+    $dirty = @(Get-DirtyEntries $status.Out)
+    if ($status.Code -ne 0 -or $dirty.Count) {
+        Write-Host "[worker] $issueKey SKIPPED: dirty working tree in $repoPath ($($dirty.Count) entries) - clean it (commit/stash) and re-enable" -ForegroundColor Red
+        Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey SKIPPED dirty tree ($($dirty.Count) entries)"
         Set-TicketBlocked $issueKey "dirty working tree on the worker machine; a human must clean it"
         exit 1
     }
@@ -198,23 +223,63 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
 
     $prompt  = Get-WorkerPrompt -PromptPath (Join-Path $WorkerDir "dispatcher-prompt.md") -IssueKey $issueKey -RepoPath $repoPath -EpicNote $epicNote
 
+    $model = Get-TicketModel -Labels $labels -Default $env:ANTHROPIC_MODEL
+    if ($labels -contains 'model-opus' -and $labels -contains 'model-sonnet') {
+        Write-WorkerLog "$issueKey MODEL_LABEL_CONFLICT: both model-opus and model-sonnet - using the default" 'DarkYellow'
+    }
     $epicLog = if ($epicBranch) { " epic=$epicBranch autoMerge=$autoMerge" } else { "" }
-    Write-WorkerLog "$issueKey START repo=$repoLabel ($repoPath)$epicLog" 'Cyan'
+    $modelLog = if ($model) { $model } else { "(claude default)" }
+    Write-WorkerLog "$issueKey START repo=$repoLabel ($repoPath) model=$modelLog$epicLog" 'Cyan'
 
-    # Standard flow: merging is run.ps1's job, so the model may not merge at all (epic flow still merges).
-    $extraDeny = if ($epicBranch) { @() } else { @("Bash(gh pr merge:*)") }
-    $run = Invoke-HeadlessClaude -Prompt $prompt -RepoPath $repoPath -Tag $issueKey -ExtraDeniedTools $extraDeny
+    # Standard flow: merging is run.ps1's job, so the model may not merge at all. Epic flow merges into the
+    # epic branch itself, unless a label forbids it.
+    $extraDeny = if ($autoMerge) { @() } else { @("Bash(gh pr merge:*)") }
+    Set-MergeGate -Path $MergeGateFile -IssueKey $issueKey   # nothing from an earlier run counts
+    $run = Invoke-HeadlessClaude -Prompt $prompt -RepoPath $repoPath -Tag $issueKey -ExtraDeniedTools $extraDeny -Model $model
     $jsonl = $run.Jsonl
 
-    # A failed headless run is never reported as DONE: log it and take the self-eject path, so a human
-    # looks at it instead of the next tick silently retrying. The no-progress guard is skipped (reset).
+    # Usage limit: not the ticket's fault. No label changes; save and reset the clone, and put an
+    # In Progress ticket back in Backlog so the first run after the reset picks it up again.
+    if ($run.UsageLimit) {
+        $restore = Restore-DevCheckout -RepoPath $repoPath -Tag $issueKey
+        if ($restore.Error) { Write-WorkerLog "$issueKey RESTORE_FAILED in ${repoPath}: $($restore.Error)" 'Red' }
+        try {
+            $cur = Get-JiraIssue $issueKey
+            if ($cur.fields.status.name -eq 'In Progress' -and @($cur.fields.labels) -contains 'claude-todo') {
+                Set-IssueTransition $issueKey $JiraTransition.Backlog 'Backlog' | Out-Null
+            }
+        } catch {
+            Write-WorkerLog "$issueKey BACKLOG_RETURN_FAILED: $($_.Exception.Message)" 'Red'
+        }
+        exit 0
+    }
+
+    # A timed-out or failed run is never reported as DONE: save what it left, reset the clone to dev and
+    # take the self-eject path, so a human looks at it instead of the next tick silently retrying.
     if ($run.Failure) {
         Write-WorkerLog "$issueKey FAILED cost=$($run.Cost) reason=$($run.Failure) log=$jsonl" 'Red'
-        Set-TicketBlocked $issueKey "headless claude run failed ($($run.Failure)). Run log on the worker machine: $jsonl"
+        $restore = Restore-DevCheckout -RepoPath $repoPath -Tag $issueKey
+        if ($restore.Error) {
+            Write-WorkerLog "$issueKey RESTORE_FAILED in ${repoPath}: $($restore.Error)" 'Red'
+            $kept = "The clone could NOT be reset to dev: $($restore.Error)."
+        } elseif ($restore.Saved.Count) {
+            $kept = "The clone is back on a clean dev; its unfinished work is saved on the worker machine: $($restore.Saved -join ', ')."
+        } else {
+            $kept = "The clone is back on a clean dev; there was no uncommitted work."
+        }
+        $why = if ($run.TimedOut) { "the run exceeded the $($run.TimeoutMinutes) min limit and its process tree was stopped" } else { "headless claude run failed ($($run.Failure))" }
+        Set-TicketBlocked $issueKey "$why. $kept Run log: $jsonl" -TransitionId $JiraTransition.Blocked
         Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $false | Out-Null
+        if ($run.TimedOut) { exit 0 }
         exit 1
     }
-    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey DONE cost=$($run.Cost)"
+    Add-Content (Join-Path $LogDir "summary.log") "$(Get-Date -Format s) $issueKey DONE cost=$($run.Cost) model=$($run.Model)"
+
+    # Leftovers of a finished run would get the next ticket in this repo refused as "dirty".
+    if (@(Get-DirtyEntries (Invoke-Git -C $repoPath status --porcelain).Out).Count) {
+        $restore = Restore-DevCheckout -RepoPath $repoPath -Tag $issueKey
+        if ($restore.Error) { Write-WorkerLog "$issueKey RESTORE_FAILED in ${repoPath}: $($restore.Error)" 'Red' }
+    }
 
     # Steps 3-4: the PR Claude just opened goes straight into the deterministic merge step.
     if (-not $epicBranch) {
@@ -226,6 +291,10 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
         }
         if ($mine.Count) {
             Update-NoProgressCount -StatePath $NoProgressFile -IssueKey $issueKey -NoProgress $false | Out-Null
+            $report = Get-RunReport $run.ResultText
+            if ($report.Tests -eq 'GREEN' -and $report.Api) {
+                Set-MergeGate -Path $MergeGateFile -IssueKey $issueKey -Sha $mine[0].HeadSha -Api $report.Api
+            }
             $outcome = Invoke-PrMergeFlow -Pr $mine[0] -CiTimeoutFile $CiTimeoutFile
             Write-WorkerLog "$issueKey MERGE_STEP outcome=$outcome" 'Cyan'
             exit 0
