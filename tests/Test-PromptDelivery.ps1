@@ -14,10 +14,11 @@ if (-not (($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows)) {
 }
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $root 'worker-lib.ps1')
+. (Join-Path $PSScriptRoot 'config.fixture.ps1')
 
 $EmDash = [string][char]0x2014
 $PlL    = [string][char]0x0142                       # l-stroke
-$PlRepo = 'E:\dev\Za' + [char]0x017C + [char]0x00F3 + $PlL + [char]0x0107 + '-test'   # "Zazolc" with diacritics
+$PlRepo = 'C:\repos\Za' + [char]0x017C + [char]0x00F3 + $PlL + [char]0x0107 + '-test'   # "Zazolc" with diacritics
 
 $failures = New-Object System.Collections.Generic.List[string]
 function Check([string]$name, [bool]$ok, [string]$detail) {

@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $root 'worker-lib.ps1')
 . (Join-Path $root 'worker-flow.ps1')
+. (Join-Path $PSScriptRoot 'config.fixture.ps1')
 
 $failures = New-Object System.Collections.Generic.List[string]
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
@@ -149,7 +150,7 @@ G $repo add committed.txt | Out-Null
 G $repo commit -m work | Out-Null
 Set-Content (Join-Path $repo 'tracked.txt') 'uncommitted edit'
 Set-Content (Join-Path $repo 'untracked.txt') 'new file'
-Set-Content (Join-Path $repo 'gource.ppm') 'keep me'
+Set-Content (Join-Path $repo 'ignored-media.bin') 'keep me'
 $res = Restore-DevCheckout -RepoPath $repo -Tag 'KAN-1'
 $patch = @($res.Saved | Where-Object { $_ -like '*.patch' })[0]
 Check 'restore: no error' (-not $res.Error) $res.Error
@@ -157,7 +158,7 @@ Check 'restore: clone is on dev, clean, tracked file back' ((G $repo rev-parse -
 Check 'restore: diff holds the edit and the new file' ((Get-Content $patch -Raw) -match 'uncommitted edit' -and (Get-Content $patch -Raw) -match 'new file')
 Check 'restore: unpushed commit saved as a patch' (@(Get-ChildItem $tmp -Directory -Filter '*-commits' | Get-ChildItem).Count -eq 1)
 Check 'restore: the feature branch itself is kept' ((G $repo log --format=%s -1 feat/KAN-1-x) -eq 'work')
-Check 'restore: ignored media file untouched and not in the diff' ((Test-Path (Join-Path $repo 'gource.ppm')) -and (Get-Content $patch -Raw) -notmatch 'keep me')
+Check 'restore: ignored media file untouched and not in the diff' ((Test-Path (Join-Path $repo 'ignored-media.bin')) -and (Get-Content $patch -Raw) -notmatch 'keep me')
 
 Set-Content (Join-Path $repo 'tracked.txt') 'committed straight on dev'
 G $repo commit -am oops | Out-Null
@@ -171,17 +172,23 @@ $worker = Join-Path $h '.claude-worker'
 $logs = Join-Path $worker 'logs'
 $fake = Join-Path $tmp 'fake'
 $bin = Join-Path $fake 'bin'
-foreach ($d in $logs, $bin, (Join-Path $h 'dev/CreativeCookies')) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+foreach ($d in $logs, $bin, (Join-Path $h 'dev')) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 foreach ($f in 'run.ps1', 'worker-lib.ps1', 'worker-flow.ps1', 'dispatcher-prompt.md', 'worker-mcp.json', 'worker-settings.json') { Copy-Item (Join-Path $root $f) $worker }
-$api = Join-Path $h 'dev/CreativeCookies/CreativeCookies.VideoHosting'
+$api = Join-Path $h 'dev/api'
+# config.ps1 of the temporary HOME: the test configuration with the real clone path, plus $extra lines.
+$fixture = Get-Content (Join-Path $PSScriptRoot 'config.fixture.ps1') -Raw
+function Set-Config([string]$extra = '') {
+    [IO.File]::WriteAllText((Join-Path $worker 'config.ps1'), "$fixture`n`$RepoMap = @{ 'repo-api' = '$api' }`n$extra`n", $WorkerUtf8)
+}
+Set-Config
 New-Repo (Join-Path $tmp 'origin-api.git') $api
-Set-Content (Join-Path $api 'gource.ppm') 'keep me'
+Set-Content (Join-Path $api 'ignored-media.bin') 'keep me'
 
 New-Script (Join-Path $bin 'docker') "echo 29.0.0`n"
 New-Script (Join-Path $bin 'claude') @'
 printf '%s\n' "$@" > "$FAKE_DIR/argv.txt"
 cat > "$FAKE_DIR/prompt.txt"
-key=$(sed -n 's/^Process ONLY issue \(KAN-[0-9]*\)\..*/\1/p' "$FAKE_DIR/prompt.txt")
+key=$(sed -n 's/^Process ONLY issue \([A-Z]*-[0-9]*\)\..*/\1/p' "$FAKE_DIR/prompt.txt")
 echo "$key" >> "$FAKE_DIR/runs.txt"
 : > "$FAKE_DIR/inprogress-$key"
 echo '{"type":"system","subtype":"init","model":"fake-model"}'
@@ -211,6 +218,7 @@ $env:JIRA_TOKEN = 'not-a-token'
 $env:ANTHROPIC_MODEL = 'opus'
 $env:WORKER_RUN_TIMEOUT_MINUTES = '0.1'
 $FakeState = Join-Path $env:FAKE_DIR 'state.json'
+Add-Content (Join-Path $env:FAKE_DIR 'env-loaded.txt') 'loaded'
 function Get-State {
     $s = Get-Content $FakeState -Raw | ConvertFrom-Json -AsHashtable
     foreach ($k in @($s.tickets.Keys)) {
@@ -230,11 +238,12 @@ function Invoke-Jira {
         $keys = @($s.tickets.Keys | Sort-Object | Where-Object { $s.tickets[$_].status -eq $want -and $s.tickets[$_].labels -contains 'claude-todo' })
         return [pscustomobject]@{ issues = @($keys | ForEach-Object { [pscustomobject]@{ key = $_; fields = [pscustomobject]@{ labels = @($s.tickets[$_].labels) } } }) }
     }
-    $null = $Path -match '^/rest/api/3/issue/(KAN-\d+)([^?]*)'
+    $null = $Path -match '^/rest/api/3/issue/([A-Z]+-\d+)([^?]*)'
     $k = $Matches[1]; $rest = $Matches[2]; $t = $s.tickets[$k]
     if ($Method -eq 'Get') { return [pscustomobject]@{ fields = [pscustomobject]@{ labels = @($t.labels); status = [pscustomobject]@{ name = $t.status; statusCategory = [pscustomobject]@{ key = $t.cat } } } } }
     if ($rest -eq '/transitions') {
-        $map = @{ '11' = @('Backlog', 'new'); '2' = @('In Review', 'indeterminate'); '41' = @('Blocked', 'indeterminate'); '51' = @('Done', 'done') }
+        $map = @{ '11' = @('Backlog', 'new'); '2' = @('In Review', 'indeterminate'); '41' = @('Blocked', 'indeterminate'); '51' = @('Done', 'done'); '911' = @('Backlog', 'new'); '902' = @('In Review', 'indeterminate'); '941' = @('Blocked', 'indeterminate'); '951' = @('Done', 'done') }
+        Add-Content (Join-Path $env:FAKE_DIR 'transitions.txt') "$k $($Body.transition.id)"
         $t.status = $map[$Body.transition.id][0]; $t.cat = $map[$Body.transition.id][1]
     } elseif ($rest -eq '/comment') {
         $s.comments += "$k $($Body.body.content[0].content[0].text)"
@@ -266,29 +275,29 @@ function Invoke-Gh {
     $n = [int]$args[2]
     if ($line -like 'pr view*title,body,commits') { return & $ok '{"title":"t","body":"b","commits":[]}' }
     if ($line -like 'pr view*') {
-        $done = $s.merged -contains "KAN-$n"
-        $o = @{ state = $(if ($done) { 'MERGED' } else { 'OPEN' }); mergeable = 'MERGEABLE'; headRefOid = "sha$n"; headRefName = "feat/KAN-$n-x"; baseRefName = 'dev'; url = "u$n"; mergeCommit = $(if ($done) { @{ oid = "merge$n" } }) }
+        $done = $s.merged -contains "$($s.key)-$n"
+        $o = @{ state = $(if ($done) { 'MERGED' } else { 'OPEN' }); mergeable = 'MERGEABLE'; headRefOid = "sha$n"; headRefName = "feat/$($s.key)-$n-x"; baseRefName = 'dev'; url = "u$n"; mergeCommit = $(if ($done) { @{ oid = "merge$n" } }) }
         return & $ok ($o | ConvertTo-Json -Compress)
     }
     if ($line -like 'pr checks*') { return & $ok '[{"name":"b","bucket":"pass","link":"l","workflow":"PR Build & Unit Tests"}]' }
-    if ($line -like 'pr merge*') { $s.merged = @($s.merged) + "KAN-$n"; Save-State $s; return & $ok '' }
+    if ($line -like 'pr merge*') { $s.merged = @($s.merged) + "$($s.key)-$n"; Save-State $s; return & $ok '' }
     throw "unexpected gh call: $line"
 }
 '@, $WorkerUtf8)
 
-function Set-Scenario([hashtable]$tickets, [string]$mode, [string[]]$prs = @()) {
+function Set-Scenario([hashtable]$tickets, [string]$mode, [string[]]$prs = @(), [string]$key = 'KAN') {
     Get-ChildItem $fake -File | Remove-Item -Force
     Get-ChildItem $logs | Remove-Item -Recurse -Force
-    @{ tickets = $tickets; comments = @(); merged = @(); prs = $prs } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $fake 'state.json')
+    @{ tickets = $tickets; comments = @(); merged = @(); prs = $prs; key = $key } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $fake 'state.json')
     Set-Content (Join-Path $fake 'mode') $mode
 }
 function T([string[]]$labels = @('claude-todo', 'repo-api'), [string]$status = 'Backlog') {
     @{ status = $status; cat = $(if ($status -eq 'Backlog') { 'new' } else { 'indeterminate' }); labels = $labels }
 }
-function Invoke-Worker {
+function Invoke-Worker([string]$firstBin = $bin) {
     $saved = $env:HOME, $env:PATH
     try {
-        $env:HOME = $h; $env:PATH = "$bin$([IO.Path]::PathSeparator)$($saved[1])"; $env:FAKE_DIR = $fake
+        $env:HOME = $h; $env:PATH = "$firstBin$([IO.Path]::PathSeparator)$bin$([IO.Path]::PathSeparator)$($saved[1])"; $env:FAKE_DIR = $fake
         $out = & pwsh -NoProfile -File (Join-Path $worker 'run.ps1') 2>&1 | Out-String
         return @{ Out = $out; Code = $LASTEXITCODE }
     } finally { $env:HOME, $env:PATH = $saved }
@@ -314,7 +323,7 @@ Check 'e2e timeout: ticket claude-blocked, status Blocked' ($k1.labels -contains
 Check 'e2e timeout: comment says why' (@($s.comments | Where-Object { $_ -match 'KAN-1 .*exceeded the 0.1 min limit' }).Count -eq 1) ($s.comments -join ' | ')
 $patches = @(Get-ChildItem $logs -Filter 'saved-*-KAN-1.patch')
 Check 'e2e timeout: uncommitted diff saved in the log folder' ($patches.Count -eq 1 -and (Get-Content $patches[0] -Raw) -match 'uncommitted edit' -and (Get-Content $patches[0] -Raw) -match 'new file')
-Check 'e2e timeout: clone is a clean dev again, ignored file kept' ((Repo-Clean) -and (Test-Path (Join-Path $api 'gource.ppm')))
+Check 'e2e timeout: clone is a clean dev again, ignored file kept' ((Repo-Clean) -and (Test-Path (Join-Path $api 'ignored-media.bin')))
 Set-Content (Join-Path $fake 'mode') 'ok'
 $r = Invoke-Worker
 Check 'e2e timeout: the next run takes the next ticket and finishes it' (((Lines 'runs.txt') -join ',') -eq 'KAN-1,KAN-2' -and (State).tickets['KAN-2'].status -eq 'Done') "$((Lines 'runs.txt') -join ',') $(Summary)"
@@ -365,7 +374,7 @@ Add-Content (Join-Path $worker 'env.ps1') @'
 
 function Invoke-RestMethod {
     param([string]$Uri, [hashtable]$Headers)
-    if ($Uri -notmatch '/issue/(KAN-\d+)\?fields=status$') { throw "no network in tests: $Uri" }
+    if ($Uri -notmatch '/issue/([A-Z]+-\d+)\?fields=status$') { throw "no network in tests: $Uri" }
     $t = (Get-State).tickets[$Matches[1]]
     return [pscustomobject]@{ fields = [pscustomobject]@{ status = [pscustomobject]@{ name = $t.status; statusCategory = [pscustomobject]@{ key = $t.cat } } } }
 }
@@ -377,6 +386,63 @@ Check 'e2e park: the same run takes the next free ticket, not the blocked one' (
 $before = @((Summary) -split "`n" | Where-Object { $_ -match 'KAN-1' }).Count
 $r = Invoke-Worker
 Check 'e2e park: later runs do not touch or log the parked PR' (@((Summary) -split "`n" | Where-Object { $_ -match 'KAN-1' }).Count -eq $before)
+
+# --- missing or invalid config.ps1: logged, exit 1, nothing called, nothing touched
+$record = Join-Path $tmp 'record'
+New-Item -ItemType Directory -Path $record | Out-Null
+foreach ($tool in 'git', 'gh', 'docker') { New-Script (Join-Path $record $tool) "echo $tool >> `"`$FAKE_DIR/tools.txt`"`nexit 1`n" }
+function Check-NothingTouched([string]$name, $r, [string]$logged) {
+    $k1 = (State).tickets['KAN-1']
+    $calls = @(Lines 'tools.txt') + @(Lines 'jira-calls.txt') + @(Lines 'gh-calls.txt') + @(Lines 'env-loaded.txt') + @(Lines 'runs.txt')
+    Check $name ($r.Code -eq 1 -and @(Get-Content (Join-Path $logs 'summary.log') -ErrorAction SilentlyContinue).Count -eq 1 -and (Summary) -match $logged -and $calls.Count -eq 0 -and $k1.status -eq 'Backlog' -and ($k1.labels -join ',') -eq 'claude-todo,repo-api') "code=$($r.Code) calls=$($calls -join ',') $(Summary)"
+}
+Set-Scenario @{ 'KAN-1' = (T) } 'ok'
+Remove-Item (Join-Path $worker 'config.ps1')
+Check-NothingTouched 'e2e config missing: CONFIG_MISSING, exit 1, no Jira/gh/git/docker call' (Invoke-Worker $record) ' CONFIG_MISSING: '
+$bad = @(
+    @('project key',       "`$WorkerProjectKey = 'kan'",                    ' CONFIG_INVALID: .*WorkerProjectKey'),
+    @('empty RepoMap',     '$RepoMap = @{}',                                ' CONFIG_INVALID: .*RepoMap'),
+    @('default label',     "`$DefaultRepoLabel = 'repo-x'",                 ' CONFIG_INVALID: .*DefaultRepoLabel'),
+    @('workflow missing',  '$RequiredWorkflows = @{}',                      ' CONFIG_INVALID: .*RequiredWorkflows'),
+    @('transition missing', "`$JiraTransition.Remove('Done')",              ' CONFIG_INVALID: .*JiraTransition'),
+    @('syntax error',      '$RepoMap = @{',                                 ' CONFIG_INVALID: '),
+    @('error while loading', "throw 'broken on purpose'",                   ' CONFIG_INVALID: .*broken on purpose')
+)
+foreach ($b in $bad) {
+    Set-Scenario @{ 'KAN-1' = (T) } 'ok'
+    Set-Config $b[1]
+    Check-NothingTouched "e2e config invalid ($($b[0])): CONFIG_INVALID, exit 1, no call" (Invoke-Worker $record) $b[2]
+}
+
+# --- an unsubstituted token in the prompt stops the run before claude
+Set-Config
+$promptFile = Join-Path $worker 'dispatcher-prompt.md'
+$promptText = [IO.File]::ReadAllText($promptFile)
+[IO.File]::WriteAllText($promptFile, $promptText + "`n{{NOT_A_SETTING}}`n", $WorkerUtf8)
+Set-Scenario @{ 'KAN-1' = (T) } 'ok'
+$r = Invoke-Worker
+Check 'e2e prompt token left over: PROMPT_INVALID, exit 1, claude not started, ticket untouched' ($r.Code -eq 1 -and (Summary) -match 'PROMPT_INVALID: .*NOT_A_SETTING' -and (Lines 'runs.txt').Count -eq 0 -and (Lines 'transitions.txt').Count -eq 0 -and (State).tickets['KAN-1'].status -eq 'Backlog') "$($r.Code) $(Summary)"
+[IO.File]::WriteAllText($promptFile, $promptText, $WorkerUtf8)
+
+# --- another project: key ABC, other transition ids, nothing ignored
+Set-Config "`$WorkerProjectKey = 'ABC'`n`$JiraTransition = @{ Backlog = '911'; InProgress = '931'; InReview = '902'; Blocked = '941'; Done = '951' }`nRemove-Variable WorkerIgnoredDirt"
+Set-Scenario @{ 'ABC-1' = (T) } 'ok' @() 'ABC'
+$null = Invoke-Worker
+Check 'e2e ABC: without ignored files an untracked file makes the tree dirty' ((Summary) -match 'ABC-1 SKIPPED dirty tree \(1 entries\)' -and (Lines 'runs.txt').Count -eq 0) (Summary)
+Remove-Item (Join-Path $api 'ignored-media.bin')
+Set-Scenario @{ 'ABC-1' = (T @('claude-todo', 'repo-api', 'blocked-by-ABC-2')); 'ABC-2' = (T @('other')); 'ABC-3' = (T @('claude-todo', 'repo-api', 'blocked-by-KAN-9')) } 'ok' @('KAN-9') 'ABC'
+$r = Invoke-Worker
+$s = State
+$searches = @((Lines 'jira-calls.txt') | Where-Object { $_ -like '*search/jql*' })
+Check 'e2e ABC: both searches ask for project ABC' ($searches.Count -eq 2 -and @($searches | Where-Object { $_ -cnotlike '*jql=project%20%3D%20ABC%20AND*' }).Count -eq 0) ($searches -join ' | ')
+Check 'e2e ABC: blocked-by-ABC-<n> waits, a KAN-shaped label does not count' (((Lines 'runs.txt') -join ',') -eq 'ABC-3') "$((Lines 'runs.txt') -join ',') $(Summary)"
+Check 'e2e ABC: merged and closed with the configured transition id' ($s.merged -contains 'ABC-3' -and ((Lines 'transitions.txt') -join ',') -eq 'ABC-3 951') "$((Lines 'transitions.txt') -join ',') $(Summary)"
+Check 'e2e ABC: a KAN-shaped PR is left alone' (@((Lines 'gh-calls.txt') | Where-Object { $_ -match '^pr (view|checks|merge) 9 ' }).Count -eq 0)
+$sent = (Lines 'prompt.txt') -join "`n"
+Check 'e2e ABC: the prompt on stdin names project ABC, no token left' ($sent -cmatch 'project = ABC AND labels' -and $sent -cnotmatch 'KAN' -and $sent -notmatch '\{\{')
+Set-Scenario @{ 'ABC-1' = (T) } 'hang' @() 'ABC'
+$null = Invoke-Worker
+Check 'e2e ABC: clone restore works with nothing ignored' ((Repo-Clean) -and @(Get-ChildItem $logs -Filter 'saved-*-ABC-1.patch').Count -eq 1 -and ((Lines 'transitions.txt') -join ',') -eq 'ABC-1 941') (Summary)
 }
 
 Remove-Item -Recurse -Force $tmp

@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $root 'worker-lib.ps1')
 . (Join-Path $root 'worker-flow.ps1')
+. (Join-Path $PSScriptRoot 'config.fixture.ps1')
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("seqmerge-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -45,7 +46,7 @@ function Invoke-Jira {
     if ($Path -like '/rest/api/3/search/jql*') {
         return [pscustomobject]@{ issues = @($script:SearchKeys | ForEach-Object { [pscustomobject]@{ key = $_ } }) }
     }
-    if ($Path -notmatch '^/rest/api/3/issue/(KAN-\d+)(.*)$') { throw "unexpected Jira call $Method $Path" }
+    if ($Path -notmatch '^/rest/api/3/issue/([A-Z]+-\d+)(.*)$') { throw "unexpected Jira call $Method $Path" }
     $k = $Matches[1]; $rest = $Matches[2]
     $t = $script:Tickets[$k]
     if (-not $t) { throw "404 $k" }
@@ -278,12 +279,12 @@ $o = Run-Gated @('claude-todo') { $script:OnChecks = { $script:Tickets['KAN-5'].
 Check-Parked 'no-auto-merge added while CI was running still counts' $o 'label no-auto-merge'
 
 $cases = @(
-    @('migration (EF Core folder)', 'MyHub.VideoHosting.DAL/Migrations/20261226_Add.cs', 'database migration'),
+    @('migration (EF Core folder)', 'App.DAL/Migrations/20261226_Add.cs',                'database migration'),
     @('migration (sql file)',       'deploy/initdb/01.sql',                              'database migration'),
-    @('API contract folder',        'MyHub.VideoHosting.DTOs/Contract/page-texts.json',  'public API contract change'),
+    @('API contract folder',        'App.DTOs/Contract/page-texts.json',                 'public API contract change'),
     @('API docs',                   'docs/api/endpoints/Users.md',                       'public API contract change'),
     @('deployment file',            'deploy/docker-compose.yml',                         'deployment or server files'),
-    @('provisioning script',        'provisioning/box/backup/cc-backup.sh',              'deployment or server files'),
+    @('provisioning script',        'provisioning/box/backup/backup.sh',                 'deployment or server files'),
     @('workflow',                   '.github/workflows/deploy.yml',                      'CI or deployment workflow')
 )
 foreach ($c in $cases) {
@@ -383,6 +384,45 @@ Check 'stale: JQL asks for In Progress + claude-todo' (@($script:JiraCalls | Whe
 $script:Tickets['KAN-7'].Status = 'In Progress'; Invoke-StaleRecovery -OpenPrs @() -NoProgressFile $np | Out-Null
 $script:Tickets['KAN-7'].Status = 'In Progress'; Invoke-StaleRecovery -OpenPrs @() -NoProgressFile $np | Out-Null
 Check 'stale: 3rd recovery of the same ticket ejects it (no endless loop)' ($script:Tickets['KAN-7'].Labels.Contains('claude-blocked'))
+
+# ================================================================ 8. another project key
+$WorkerProjectKey = 'ABC'
+function New-AbcPr([string]$head = 'feat/ABC-5-thing') {
+    $script:PrHead = $head; $script:Branch = $head
+    $pr = New-Pr; $pr.IssueKey = 'ABC-5'
+    return $pr
+}
+function Reset-Abc {
+    Reset-All
+    $script:Tickets['ABC-5'] = New-Ticket 'In Progress' 'indeterminate' @('claude-todo')
+    Set-MergeGate -Path $GateFile -IssueKey 'ABC-5' -Sha 'aaa111' -Api 'UNCHANGED'
+}
+Reset-Abc
+$script:PrList = '[{"number":4,"url":"u4","headRefName":"feat/KAN-4-y","headRefOid":"s4"},{"number":5,"url":"u5","headRefName":"feat/ABC-5-z","headRefOid":"s5"},{"number":6,"url":"u6","headRefName":"feat/ABCD-6-z","headRefOid":"s6"},{"number":7,"url":"u7","headRefName":"feat/abc-7-z","headRefOid":"s7"}]'
+$prs = @(Get-WorkerOpenPrs -RepoMap @{ 'repo-api' = (Join-Path $tmp 'repo') } -RequiredWorkflows $RequiredWorkflows)
+Check 'project ABC: only feat/ABC-<n>-* heads are worker PRs' ((($prs | ForEach-Object { $_.IssueKey }) -join ',') -eq 'ABC-5') (($prs | ForEach-Object { $_.IssueKey }) -join ',')
+
+$o = Invoke-PrMergeFlow -Pr (New-AbcPr)
+Check 'project ABC: a feat/ABC-* PR is merged and closed' ($o -eq 'MERGED' -and (Merged) -eq 1 -and $script:Tickets['ABC-5'].Status -eq 'Done') $o
+Reset-Abc
+$o = Invoke-PrMergeFlow -Pr (New-AbcPr 'feat/KAN-5-thing')
+Check 'project ABC: a feat/KAN-* PR is refused' ($o -eq 'REFUSED' -and (Merged) -eq 0 -and $script:Transitions.Count -eq 0) $o
+Check 'project ABC: the refusal names the configured project' ((Get-Content (Join-Path $tmp 'summary.log') -Raw) -cmatch 'worker merges only feat/ABC-\* into dev')
+
+Reset-Abc
+$why = Invoke-ConflictPass (New-AbcPr 'feat/KAN-5-thing') 'opus'
+Check 'project ABC: branch guard refuses feat/KAN-*, no git, no claude' ($why -like "refusing to touch non-feature branch*" -and $script:GitCalls.Count -eq 0 -and $script:ClaudeCalls.Count -eq 0) $why
+Reset-Abc
+$script:HeadSeq.Enqueue('aaa111'); $script:HeadSeq.Enqueue('bbb222')
+$why = Invoke-ConflictPass (New-AbcPr) 'opus'
+Check 'project ABC: branch guard lets feat/ABC-* through' ($null -eq $why -and $script:ClaudeCalls.Count -eq 1) "$why"
+
+Reset-Abc
+$script:SearchKeys = @('ABC-5')
+$rec = @(Invoke-StaleRecovery -OpenPrs @())
+$search = @($script:JiraCalls | Where-Object { $_ -like '*search/jql*' })
+Check 'project ABC: stale recovery searches project ABC' (($rec -join ',') -eq 'ABC-5' -and $search.Count -eq 1 -and $search[0] -clike '*jql=project%20%3D%20ABC%20AND%20labels*') ($search -join ' | ')
+. (Join-Path $PSScriptRoot 'config.fixture.ps1')
 
 # ================================================================ JIRA_SITE
 $savedSite = $env:JIRA_SITE

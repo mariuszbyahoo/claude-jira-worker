@@ -7,6 +7,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $root 'worker-lib.ps1')
+. (Join-Path $PSScriptRoot 'config.fixture.ps1')
 
 $failures = New-Object System.Collections.Generic.List[string]
 function Check([string]$name, [bool]$ok, [string]$detail) {
@@ -21,7 +22,7 @@ $script:Calls    = New-Object System.Collections.Generic.List[object]
 function Invoke-RestMethod {
     param([string]$Uri, [hashtable]$Headers, [string]$Method = 'Get')
     $script:Calls.Add([pscustomobject]@{ Uri = $Uri; Method = $Method; Auth = $Headers.Authorization })
-    if ($Uri -notmatch '/issue/(KAN-\d+)\?fields=status$') { throw "unexpected call: $Method $Uri" }
+    if ($Uri -notmatch '/issue/([A-Z]+-\d+)\?fields=status$') { throw "unexpected call: $Method $Uri" }
     $s = $script:Statuses[$Matches[1]]
     if (-not $s) { throw "404 Not Found" }
     return [pscustomobject]@{ fields = [pscustomobject]@{ status = [pscustomobject]@{ name = $s[0]; statusCategory = [pscustomobject]@{ key = $s[1] } } } }
@@ -82,6 +83,14 @@ $r = Run-Gate @((New-Issue 'KAN-10' @('blocked-by-KAN-2')), (New-Issue 'KAN-11' 
 Check 'all blocked -> none eligible'             ($null -eq $r.Picked) "picked=$($r.Picked) logs=$($r.Logs.Count)"
 $r = Run-Gate @()
 Check 'empty candidate list -> none'             ($null -eq $r.Picked) ''
+
+# 8. another project key: its own labels count, KAN-shaped ones do not
+$WorkerProjectKey = 'ABC'
+$script:Statuses['ABC-2'] = @('In Progress', 'indeterminate')
+$b = (Get-IssueBlockers @('blocked-by-ABC-2', 'blocked-by-KAN-2', 'blocked-by-ABCD-3', 'blocked-by-abc-4')) -join ','
+Check 'project ABC: only blocked-by-ABC-<n> labels'  ($b -eq 'ABC-2') $b
+$r = Run-Gate @((New-Issue 'ABC-10' @('blocked-by-ABC-2')), (New-Issue 'ABC-11' @('blocked-by-KAN-2')))
+Check 'project ABC: blocked ticket skipped, KAN-shaped label ignored' ($r.Picked -eq 'ABC-11' -and $script:Calls.Count -eq 1) "picked=$($r.Picked) calls=$($script:Calls.Count)"
 
 # ---- docker mock (docker is called through Invoke-NativeProcess, which bounds it in time) ----
 function Invoke-NativeProcess {
