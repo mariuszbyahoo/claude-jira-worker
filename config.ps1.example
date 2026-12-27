@@ -1,0 +1,37 @@
+# Project configuration for claude-jira-worker. Copy to ~/.claude-worker/config.ps1 and edit the copy.
+# run.ps1 checks it at the start of every run and stops with CONFIG_MISSING or CONFIG_INVALID, before any
+# Jira, gh or git call. Credentials belong in env.ps1, not here.
+# Keep the file ASCII-only on Windows PowerShell 5.1.
+
+# Jira project key. Tickets are ABC-<n>, feature branches feat/ABC-<n>-<slug>, blockers blocked-by-ABC-<n>.
+$WorkerProjectKey = 'ABC'
+
+# Ticket label -> clone on this machine. The labels must start with "repo-". On Windows a plain path such
+# as 'C:\dev\my-api' works too. Each clone needs a GitHub origin and a dev branch.
+$RepoMap = @{
+    'repo-api' = Join-Path $HOME 'dev/my-api'
+    'repo-web' = Join-Path $HOME 'dev/my-web'
+}
+
+# Used for a ticket without a repo-* label. Must be one of the labels above.
+$DefaultRepoLabel = 'repo-api'
+
+# The pull_request workflow (its `name:`) that must be green before a merge. One entry per repository.
+$RequiredWorkflows = @{
+    'repo-api' = 'API build and tests'
+    'repo-web' = 'Web build and tests'
+}
+
+# Transition ids of your Jira workflow, from GET /rest/api/3/issue/<ticket>/transitions. Empty on purpose:
+# the worker refuses to start until all five are filled in.
+$JiraTransition = @{
+    Backlog    = ''
+    InProgress = ''
+    InReview   = ''
+    Blocked    = ''
+    Done       = ''
+}
+
+# Optional. Untracked files that live in the clones on purpose, such as 'demo.mp4'. They never count as a
+# dirty working tree and are never touched. Every status line containing one of these texts is ignored.
+$WorkerIgnoredDirt = @()

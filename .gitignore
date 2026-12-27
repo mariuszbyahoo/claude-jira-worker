@@ -1,6 +1,9 @@
 # Local secrets - never commit (contains a live Jira API token)
 env.ps1
 
+# Local project configuration (copy of config.ps1.example)
+config.ps1
+
 # Headless run event streams - raw transcripts of what the worker saw:
 # file contents, command output, and potentially secret values.
 logs/

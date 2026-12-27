@@ -25,6 +25,8 @@ function Set-WorkerUtf8 {
     }
 }
 
+# {{PROJECT_KEY}} in the prompt file becomes the configured key. Throws if any {{TOKEN}} is left, so claude
+# is never started with a half-filled prompt.
 function Get-WorkerPrompt {
     param(
         [Parameter(Mandatory = $true)][string]$PromptPath,
@@ -33,7 +35,10 @@ function Get-WorkerPrompt {
         [Parameter(Mandatory = $true)][string]$EpicNote
     )
     # -Encoding UTF8: without it PS 5.1 reads the UTF-8 file as ANSI and mangles every em-dash.
-    return (Get-Content $PromptPath -Raw -Encoding UTF8) + @"
+    $text = Get-Content $PromptPath -Raw -Encoding UTF8
+    if ($WorkerProjectKey) { $text = $text.Replace('{{PROJECT_KEY}}', $WorkerProjectKey) }
+    if ($text -match '\{\{[^{}\r\n]*\}\}') { throw "unsubstituted token $($Matches[0]) in $PromptPath" }
+    return $text + @"
 
 ## This run (set by the dispatcher script)
 Process ONLY issue $IssueKey. Skip the JQL search in step 1 - the issue is already selected.
@@ -42,8 +47,44 @@ $EpicNote
 "@
 }
 
+# ---------------------------------------------------------------------------------------------------
+# Project configuration (config.ps1, loaded by run.ps1)
+
+# $null for a usable configuration, otherwise the first problem found. The workflow entry has to be
+# non-empty because an empty name would accept any green check as the required one.
+function Get-WorkerConfigError {
+    param([object]$ProjectKey, [object]$RepoMap, [object]$DefaultRepoLabel, [object]$RequiredWorkflows, [object]$JiraTransition)
+    if ("$ProjectKey" -cnotmatch '^[A-Z][A-Z0-9_]+\z') { return "WorkerProjectKey '$ProjectKey' is not a Jira project key (capital letters, digits, _)" }
+    if ($RepoMap -isnot [hashtable] -or $RepoMap.Keys.Count -eq 0) { return 'RepoMap must be a hashtable with at least one repository' }
+    if (-not $RepoMap.ContainsKey("$DefaultRepoLabel")) { return "DefaultRepoLabel '$DefaultRepoLabel' is not a RepoMap key" }
+    if ($RequiredWorkflows -isnot [hashtable]) { return 'RequiredWorkflows must be a hashtable' }
+    foreach ($label in ($RepoMap.Keys | Sort-Object)) {
+        if (-not "$($RequiredWorkflows[$label])".Trim()) { return "RequiredWorkflows has no entry for '$label'" }
+    }
+    if ($JiraTransition -isnot [hashtable]) { return 'JiraTransition must be a hashtable' }
+    $names = @('Backlog', 'InProgress', 'InReview', 'Blocked', 'Done')
+    foreach ($name in $names) {
+        if (-not "$($JiraTransition[$name])".Trim()) { return "JiraTransition.$name is missing or empty" }
+    }
+    foreach ($name in $JiraTransition.Keys) {
+        if ($names -notcontains $name) { return "JiraTransition has an unknown entry '$name'" }
+    }
+    return $null
+}
+
+# URL-escaped JQL limited to the configured project. The only place that names the project in a query.
+function Get-WorkerJql([Parameter(Mandatory = $true)][string]$Condition) {
+    return [uri]::EscapeDataString("project = $WorkerProjectKey AND $Condition")
+}
+
+# Regex for an issue key of the configured project, without anchors. The only source of such a pattern.
+function Get-IssueKeyPattern {
+    if (-not $WorkerProjectKey) { throw 'WorkerProjectKey is not set' }
+    return [regex]::Escape($WorkerProjectKey) + '-\d+'
+}
+
 # Per-issue count of consecutive runs that left the issue untouched (still Backlog + claude-todo).
-# State is a small JSON object { "KAN-1": 2, ... }. -NoProgress:$false removes the key (reset).
+# State is a small JSON object { "ABC-1": 2, ... }. -NoProgress:$false removes the key (reset).
 # Returns the issue's count after the update.
 function Update-NoProgressCount {
     param(
@@ -296,10 +337,11 @@ function Get-DockerServerVersion {
     return $null
 }
 
-# Dependency gate: every label `blocked-by-KAN-n` names a blocker issue.
+# Dependency gate: every label `blocked-by-<KEY>-n` names a blocker issue.
 function Get-IssueBlockers {
     param([object[]]$Labels)
-    return @($Labels | ForEach-Object { if ($_ -cmatch '^blocked-by-(KAN-\d+)$') { $Matches[1] } })
+    $pattern = '^blocked-by-(' + (Get-IssueKeyPattern) + ')$'
+    return @($Labels | ForEach-Object { if ($_ -cmatch $pattern) { $Matches[1] } })
 }
 
 # Returns the first issue (in the given order) whose blockers all have statusCategory.key == 'done',

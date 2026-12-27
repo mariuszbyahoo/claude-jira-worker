@@ -9,6 +9,8 @@
 #      merges the PR into dev (merge commit, ticket to Done) or parks / blocks it.
 # All status transitions after the PR exists are made here (worker-flow.ps1), never by the model.
 # A run that times out or fails has its work saved to logs/ and its clone reset to a clean dev.
+# Project settings (Jira key, repositories, workflows, transition ids) come from config.ps1, credentials
+# from env.ps1, both next to this script in ~/.claude-worker.
 # Requirements: claude CLI, gh CLI (logged in), git, Docker engine.
 # Scheduling: Windows Task Scheduler -> run-hidden.vbs; macOS launchd -> worker-loop.sh (see install.sh).
 #
@@ -36,29 +38,6 @@ $MergeGateFile   = Join-Path $LogDir "merge-gate.json"
 
 function Wait-KeepOpen {
     if ($KeepOpen) { Read-Host "[worker] -KeepOpen: press Enter to close" | Out-Null }
-}
-
-if ($WorkerIsWindows) {
-    $RepoMap = @{
-        "repo-api"    = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting"
-        "repo-client" = "E:\dev\CreativeCookies.VideoHosting\CreativeCookies.VideoHosting.ClientApp"
-    }
-} else {
-    # macOS layout: ~/dev/CreativeCookies/<repo>. A mapped repo without a clone is self-ejected below.
-    $CcRoot  = Join-Path (Join-Path $HOME "dev") "CreativeCookies"
-    $RepoMap = @{
-        "repo-api"       = Join-Path $CcRoot "CreativeCookies.VideoHosting"
-        "repo-client"    = Join-Path $CcRoot "CreativeCookies.VideoHosting.ClientApp"
-        "repo-lustworld" = Join-Path $CcRoot "lustworld-client"
-    }
-}
-$DefaultRepoLabel = "repo-api"
-
-# The pull_request workflow that must be green before a merge (`name:` of .github/workflows/pr-build.yml).
-$RequiredWorkflows = @{
-    "repo-api"       = "PR Build & Unit Tests"
-    "repo-client"    = "PR Build & Test"
-    "repo-lustworld" = "PR Build & Test"
 }
 
 # Isolation for the headless claude call: no Cloudflare/prod tooling, no remote shells, no merge or push
@@ -92,6 +71,24 @@ if (-not $lock) { Write-Host "[worker] another run in progress, exiting"; Wait-K
 try {
     # macOS: launchd never rotates StandardOut/ErrorPath. Done under the lock so two ticks never race it.
     if ($IsMacOS) { Invoke-WorkerLogRotation -LogDir $LogDir }
+
+    # Project configuration. Loaded after the libraries, checked before anything reads it; no Jira, gh or
+    # git call is made without a valid one. Cleared first, so a missing setting is seen as missing.
+    $WorkerProjectKey = $RepoMap = $DefaultRepoLabel = $RequiredWorkflows = $JiraTransition = $null
+    $WorkerIgnoredDirt = @()
+    $configPath = Join-Path $WorkerDir "config.ps1"
+    if (-not (Test-Path $configPath)) {
+        Write-WorkerLog "CONFIG_MISSING: no $configPath - copy config.ps1.example to it and edit it" 'Red'
+        exit 1
+    }
+    try {
+        . $configPath
+        $configError = Get-WorkerConfigError -ProjectKey $WorkerProjectKey -RepoMap $RepoMap -DefaultRepoLabel $DefaultRepoLabel -RequiredWorkflows $RequiredWorkflows -JiraTransition $JiraTransition
+    } catch { $configError = "config.ps1 could not be loaded: $($_.Exception.Message -replace '\s+', ' ')" }
+    if ($configError) {
+        Write-WorkerLog "CONFIG_INVALID: $configError" 'Red'
+        exit 1
+    }
 
     # The plan's usage limit: no ticket, no Jira call, until the reset time.
     $pause = Get-UsagePause -Path $UsagePauseFile
@@ -153,7 +150,7 @@ try {
         $handled += $pending.Url
     }
 
-    $jql  = [uri]::EscapeDataString('project = KAN AND labels = claude-todo AND status = Backlog ORDER BY priority DESC, created ASC')
+    $jql  = Get-WorkerJql 'labels = claude-todo AND status = Backlog ORDER BY priority DESC, created ASC'
     try {
         $resp = Invoke-Jira -Path "/rest/api/3/search/jql?jql=$jql&maxResults=20&fields=key,labels,summary"
     } catch {
@@ -162,7 +159,7 @@ try {
     }
     if (-not $resp.issues -or $resp.issues.Count -eq 0) { Write-Host "[worker] kolejka pusta"; exit 0 }
 
-    # Dependency gate: first candidate whose `blocked-by-KAN-n` blockers are all done.
+    # Dependency gate: first candidate whose `blocked-by-<KEY>-n` blockers are all done.
     $issue = Select-UnblockedIssue -Issues @($resp.issues) -Headers $headers -BaseUrl $JiraBaseUrl
     if (-not $issue) { Write-Host "[worker] kolejka pusta (all blocked)"; exit 0 }
     $issueKey  = $issue.key
@@ -221,7 +218,13 @@ Never open a PR into dev/master/main for this issue; the whole epic is promoted 
         $epicNote = "Epic / milestone-branch flow: none. Use the standard flow - feat off origin/dev (local dev was just fast-forwarded to it), PR into dev. Do NOT transition the issue or change its labels after the PR exists: the dispatcher script waits for CI, merges and transitions."
     }
 
-    $prompt  = Get-WorkerPrompt -PromptPath (Join-Path $WorkerDir "dispatcher-prompt.md") -IssueKey $issueKey -RepoPath $repoPath -EpicNote $epicNote
+    # A prompt that cannot be built is an installation problem, not the ticket's: Jira untouched.
+    try {
+        $prompt = Get-WorkerPrompt -PromptPath (Join-Path $WorkerDir "dispatcher-prompt.md") -IssueKey $issueKey -RepoPath $repoPath -EpicNote $epicNote
+    } catch {
+        Write-WorkerLog "$issueKey PROMPT_INVALID: $($_.Exception.Message) - claude not started, Jira untouched" 'Red'
+        exit 1
+    }
 
     $model = Get-TicketModel -Labels $labels -Default $env:ANTHROPIC_MODEL
     if ($labels -contains 'model-opus' -and $labels -contains 'model-sonnet') {

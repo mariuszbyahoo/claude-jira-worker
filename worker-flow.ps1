@@ -5,8 +5,11 @@
 # Every outside call goes through one of the small wrappers below (Invoke-Jira, Invoke-Gh, Invoke-Git,
 # Invoke-HeadlessClaude, Wait-Seconds). The tests redefine those wrappers; nothing else needs mocking.
 #
+# Project settings ($WorkerProjectKey, $JiraTransition, $WorkerIgnoredDirt) come from config.ps1, which
+# run.ps1 loads after this file. They have no defaults here.
+#
 # Safety rules enforced here, not by the model:
-#   - only PRs with base 'dev' and head 'feat/KAN-<n>-*' are ever merged, and only with green checks;
+#   - only PRs with base 'dev' and head 'feat/<KEY>-<n>-*' are ever merged, and only with green checks;
 #   - never merged: human-review or no-auto-merge tickets, migrations, public API contract changes,
 #     deployment/server files, a lowered coverage threshold, AI attribution, [skip ci];
 #   - never merged: a head on which the implementation run did not report green local tests;
@@ -15,9 +18,6 @@
 #   - a done-category ticket is never transitioned again (an external Done always wins).
 
 $JiraBaseUrl = $null   # set by Initialize-WorkerJira from JIRA_SITE (env.ps1 is loaded after this file)
-
-# KAN workflow transition ids (read from the issue transitions endpoint, 2026-12-07).
-$JiraTransition = @{ Backlog = "11"; InProgress = "31"; InReview = "2"; Blocked = "41"; Done = "51" }
 
 $CiTimeoutMinutes   = 30
 $CiPollSeconds      = 30
@@ -28,9 +28,6 @@ $MergeablePollSecs  = 15
 $JiraTimeoutSeconds = 30
 $GhTimeoutSeconds   = 120
 $GitTimeoutSeconds  = 300
-
-# Untracked files that live in the repos on purpose; they never count as dirt and are never touched.
-$WorkerIgnoredDirt  = @('gource.ppm', 'myhub-history.mp4')
 
 # ---------------------------------------------------------------------------------------------------
 # Wrappers (mocked by tests)
@@ -154,11 +151,12 @@ function Get-RepoSlug([string]$RepoPath) {
     return $null
 }
 
-# Open PRs into dev authored by the gh account, head 'feat/KAN-<n>-*', across every mapped repo with a
-# clone. Throws if gh fails: without this list the worker cannot prove nothing is pending.
+# Open PRs into dev authored by the gh account, head 'feat/<KEY>-<n>-*', across every mapped repo with
+# a clone. Throws if gh fails: without this list the worker cannot prove nothing is pending.
 function Get-WorkerOpenPrs {
     param([Parameter(Mandatory = $true)][hashtable]$RepoMap, [hashtable]$RequiredWorkflows = @{})
     $prs = @()
+    $head = '^feat/(' + (Get-IssueKeyPattern) + ')-'
     foreach ($label in ($RepoMap.Keys | Sort-Object)) {
         $path = $RepoMap[$label]
         if (-not $path -or -not (Test-Path (Join-Path $path ".git"))) { continue }
@@ -167,7 +165,7 @@ function Get-WorkerOpenPrs {
         $r = Invoke-Gh pr list -R $slug --base dev --state open --author '@me' --limit 100 --json 'number,url,headRefName,headRefOid'
         if ($r.Code -ne 0) { throw "gh pr list -R $slug failed: $($r.Err)" }
         foreach ($p in @($r.Out | ConvertFrom-Json)) {
-            if ($p.headRefName -cmatch '^feat/(KAN-\d+)-') {
+            if ($p.headRefName -cmatch $head) {
                 $prs += [pscustomobject]@{
                     IssueKey = $Matches[1]; Number = [int]$p.number; Url = $p.url; HeadRefName = $p.headRefName
                     HeadSha = $p.headRefOid; Repo = $slug; RepoPath = $path; RepoLabel = $label
@@ -208,11 +206,11 @@ function Select-PendingPr {
 }
 
 # Interrupted-run recovery. Called while holding the worker lock, so no other worker run is alive.
-# A KAN ticket In Progress + claude-todo with no open worker PR was stranded by a killed run: move it
+# A project ticket In Progress + claude-todo with no open worker PR was stranded by a killed run: move it
 # back to Backlog (the queue's JQL only sees Backlog) and count it against the no-progress guard.
 function Invoke-StaleRecovery {
     param([object[]]$OpenPrs, [string]$NoProgressFile, [int]$NoProgressLimit = 3)
-    $jql = [uri]::EscapeDataString('project = KAN AND labels = claude-todo AND status = "In Progress"')
+    $jql = Get-WorkerJql 'labels = claude-todo AND status = "In Progress"'
     $resp = Invoke-Jira -Path "/rest/api/3/search/jql?jql=$jql&maxResults=50&fields=key,labels,status"
     $withPr = @($OpenPrs | ForEach-Object { $_.IssueKey })
     $recovered = @()
@@ -352,7 +350,7 @@ Task: the pull request $($Pr.Url) (branch '$($Pr.HeadRefName)', issue $($Pr.Issu
 function Invoke-ConflictPass($Pr, [string]$Model) {
     $path = $Pr.RepoPath
     $b = $Pr.HeadRefName
-    if ($b -cnotmatch '^feat/KAN-\d+-') { return "refusing to touch non-feature branch '$b'" }
+    if ($b -cnotmatch "^feat/$(Get-IssueKeyPattern)-") { return "refusing to touch non-feature branch '$b'" }
     $st = Invoke-Git -C $path status --porcelain
     if ($st.Code -ne 0 -or @(Get-DirtyEntries $st.Out).Count) { return "working tree of $path is not clean" }
     foreach ($a in @(@('fetch', 'origin'), @('checkout', '-B', $b, "origin/$b"))) {
@@ -415,8 +413,8 @@ function Invoke-PrMergeFlow {
     $k = $Pr.IssueKey
     try {
         $s = Get-PrState $Pr
-        if ($s.baseRefName -ne 'dev' -or $s.headRefName -cnotmatch '^feat/KAN-\d+-') {
-            Write-WorkerLog "$k REFUSED PR #$($Pr.Number): base '$($s.baseRefName)' head '$($s.headRefName)' (worker merges only feat/KAN-* into dev)" 'Red'
+        if ($s.baseRefName -ne 'dev' -or $s.headRefName -cnotmatch "^feat/$(Get-IssueKeyPattern)-") {
+            Write-WorkerLog "$k REFUSED PR #$($Pr.Number): base '$($s.baseRefName)' head '$($s.headRefName)' (worker merges only feat/$WorkerProjectKey-* into dev)" 'Red'
             return 'REFUSED'
         }
         if ($s.state -eq 'MERGED') {
@@ -631,10 +629,11 @@ function Sync-DevBranch([string]$RepoPath) {
     return $null
 }
 
-# `git status --porcelain` output -> the entries that count as dirt.
+# `git status --porcelain` output -> the entries that count as dirt. Without ignored files nothing may be
+# skipped: an empty pattern would match every line and make each tree look clean.
 function Get-DirtyEntries([string]$Porcelain) {
-    $skip = ($WorkerIgnoredDirt | ForEach-Object { [regex]::Escape($_) }) -join '|'
-    return @($Porcelain -split "`n" | Where-Object { $_.Trim() -and $_ -notmatch $skip })
+    $skip = @($WorkerIgnoredDirt | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    return @($Porcelain -split "`n" | Where-Object { $_.Trim() -and (-not $skip -or $_ -notmatch $skip) })
 }
 
 # After a run that started on a clean tree: saves everything it left behind into the log folder, then
@@ -650,7 +649,7 @@ function Restore-DevCheckout {
     $st = Invoke-Git -C $RepoPath status --porcelain
     if ($st.Code -ne 0) { return (Fail "git status failed: $($st.Err)") }
     if (@(Get-DirtyEntries $st.Out).Count) {
-        $add = @('add', '-A', '.') + @($WorkerIgnoredDirt | ForEach-Object { ":(exclude)$_" })
+        $add = @('add', '-A', '.') + @($WorkerIgnoredDirt | Where-Object { $_ } | ForEach-Object { ":(exclude)$_" })
         $r = Invoke-Git -C $RepoPath @add
         if ($r.Code -ne 0) { return (Fail "git add failed, tree left as is: $($r.Err)") }
         $patch = "$prefix.patch"
