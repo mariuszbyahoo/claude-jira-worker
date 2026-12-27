@@ -23,7 +23,7 @@ A tick is one execution of `run.ps1`. On Windows, Task Scheduler starts it every
 
 ```mermaid
 flowchart TD
-    T([Tick]) --> P{"Prechecks: lock, usage pause,<br/>Docker, Jira auth, gh"}
+    T([Tick]) --> P{"Prechecks: lock, configuration,<br/>usage pause, Docker, Jira auth, gh"}
     P -->|any fails| X([Exit, retry next tick])
     P -->|pass| S["Stale recovery:<br/>In Progress without a PR goes to Backlog"]
     S --> U{Unfinished worker PR?}
@@ -84,26 +84,18 @@ human. Clone paths and commit hashes are redacted.
 | Task Scheduler and Windows Script Host (Windows) | Start `run.ps1` through `run-hidden.vbs` without a window. |
 
 Each repository also needs a GitHub `origin` remote, a `dev` branch and a `pull_request` workflow whose name
-matches `$RequiredWorkflows`. The Jira workflow needs the statuses `Backlog`, `In Progress`, `In Review`,
-`Blocked` and `Done`.
+is set in `$RequiredWorkflows` (see *Variables in config.ps1*). The Jira workflow needs the statuses `Backlog`,
+`In Progress`, `In Review`, `Blocked` and `Done`.
 
 ## Quick start
 
-The worker is built around one setup. Change these values before the first tick on any other project:
-
-| Value | Where | Default |
-|---|---|---|
-| Jira project key | The JQL and `feat/KAN-*` patterns in `run.ps1`, `worker-flow.ps1`, `worker-lib.ps1`, and the text of `dispatcher-prompt.md` | `KAN` |
-| Repository map and default label | `$RepoMap`, `$DefaultRepoLabel` in `run.ps1` | `repo-api`, `repo-client`, `repo-lustworld` (the last one on macOS only) |
-| Required CI workflow per repository | `$RequiredWorkflows` in `run.ps1` | `PR Build & Unit Tests`, `PR Build & Test` |
-| Jira transition ids | `$JiraTransition` in `worker-flow.ps1` | Specific to one Jira project |
-| Paths the merge gate parks | `Get-PrContentBlockers` in `worker-flow.ps1` | See *Merge gate* |
-| LaunchAgent label (macOS) | `LABEL` in `install.sh`, the `Label` key and file name of the template in `launchd/` | `com.mariusz.claude-jira-worker` |
+Your project's settings are in one file: copy `config.ps1.example` to `~/.claude-worker/config.ps1` and edit it
+(see *Variables in config.ps1*). The steps below include this. Credentials go into `env.ps1`.
 
 To list the transition ids of a ticket (`curl` asks for the API token):
 
 ```bash
-curl -u you@example.com https://your-site.atlassian.net/rest/api/3/issue/KAN-1/transitions
+curl -u you@example.com https://your-site.atlassian.net/rest/api/3/issue/ABC-1/transitions
 ```
 
 ### macOS
@@ -138,40 +130,50 @@ curl -u you@example.com https://your-site.atlassian.net/rest/api/3/issue/KAN-1/t
    cd claude-jira-worker
    ```
 
-6. Edit the values in the table above. Clone the target repositories under `~/dev/CreativeCookies/<repo>`, or
-   change `$CcRoot` and `$RepoMap` in `run.ps1`.
-7. Install into `~/.claude-worker`. Run this again after every change: the worker runs the installed copy.
+6. Install into `~/.claude-worker`. Run this again after every update of the worker: it runs the installed copy.
 
    ```bash
    ./install.sh
    ```
 
-8. Create `env.ps1`. `-n` keeps an existing one.
+7. Create `config.ps1`. `-n` keeps an existing one.
+
+   ```bash
+   cp -n config.ps1.example ~/.claude-worker/config.ps1
+   ```
+
+8. Set the project key, repositories, workflow names and transition ids.
+
+   ```bash
+   open -e ~/.claude-worker/config.ps1
+   ```
+
+9. Create `env.ps1`. `-n` keeps an existing one.
 
    ```bash
    cp -n env.ps1.example ~/.claude-worker/env.ps1
    ```
 
-9. Fill in `env.ps1` (see *Variables in env.ps1*).
+10. Fill in the Jira credentials (see *Variables in env.ps1*).
 
-   ```bash
-   open -e ~/.claude-worker/env.ps1
-   ```
+    ```bash
+    open -e ~/.claude-worker/env.ps1
+    ```
 
-10. In Jira, give a ticket in `Backlog` the label `claude-todo` and a `repo-*` label.
-11. Enable the job.
+11. In Jira, give a ticket in `Backlog` the label `claude-todo` and one of your `repo-*` labels.
+12. Enable the job.
 
     ```bash
     launchctl enable gui/$(id -u)/com.mariusz.claude-jira-worker
     ```
 
-12. Load it. The first tick runs at once.
+13. Load it. The first tick runs at once.
 
     ```bash
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mariusz.claude-jira-worker.plist
     ```
 
-13. Watch the ticks.
+14. Watch the ticks. After `exit=1`, look for the reason in `summary.log`.
 
     ```bash
     tail -f ~/.claude-worker/logs/loop.log
@@ -206,39 +208,50 @@ tools are installed elsewhere.
    cd claude-jira-worker
    ```
 
-5. Edit the values in the table above. The Windows `$RepoMap` in `run.ps1` holds absolute paths under `E:\dev`.
-6. Create the worker folder.
+5. Create the worker folder.
 
    ```powershell
    New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude-worker"
    ```
 
-7. Copy the worker files. Run this again after every change.
+6. Copy the worker files. Run this again after every update of the worker.
 
    ```powershell
    Copy-Item run.ps1, worker-lib.ps1, worker-flow.ps1, dispatcher-prompt.md, worker-mcp.json, worker-settings.json, run-hidden.vbs "$env:USERPROFILE\.claude-worker"
    ```
 
-8. Create `env.ps1`. Skip this step if you already have one, because it would be overwritten.
+7. Create `config.ps1`. Skip this step if you already have one, because it would be overwritten.
+
+   ```powershell
+   Copy-Item config.ps1.example "$env:USERPROFILE\.claude-worker\config.ps1"
+   ```
+
+8. Set the project key, repositories, workflow names and transition ids.
+
+   ```powershell
+   notepad "$env:USERPROFILE\.claude-worker\config.ps1"
+   ```
+
+9. Create `env.ps1`. Skip this step if you already have one, because it would be overwritten.
 
    ```powershell
    Copy-Item env.ps1.example "$env:USERPROFILE\.claude-worker\env.ps1"
    ```
 
-9. Fill in `env.ps1` (see *Variables in env.ps1*).
+10. Fill in the Jira credentials (see *Variables in env.ps1*).
 
-   ```powershell
-   notepad "$env:USERPROFILE\.claude-worker\env.ps1"
-   ```
+    ```powershell
+    notepad "$env:USERPROFILE\.claude-worker\env.ps1"
+    ```
 
-10. In Jira, give a ticket in `Backlog` the label `claude-todo` and a `repo-*` label.
-11. Run the first tick by hand and read its output.
+11. In Jira, give a ticket in `Backlog` the label `claude-todo` and one of your `repo-*` labels.
+12. Run the first tick by hand and read its output.
 
     ```powershell
     powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude-worker\run.ps1"
     ```
 
-12. In Task Scheduler, create a task named `ClaudeJiraWorker` that repeats every 3 minutes, with the program
+13. In Task Scheduler, create a task named `ClaudeJiraWorker` that repeats every 3 minutes, with the program
     `wscript.exe` and the full path of `run-hidden.vbs` in the worker folder as its argument.
 
 ## Jira labels
@@ -250,10 +263,31 @@ tools are installed elsewhere.
 | `claude-blocked` | Worker or headless run | A human has to look. The worker explains why in a comment. To re-queue, restore `claude-todo` and `Backlog`. |
 | `claude-question` | Headless run | Waiting for a decision asked in a `QUESTION:` comment. Reply with an `ANSWER:` comment and swap the label back to `claude-todo`. |
 | `human-review`, `no-auto-merge` | You | The PR is never merged by the worker. |
-| `repo-api`, `repo-client`, `repo-lustworld` | You | Selects the repository (`$RepoMap`). Without a `repo-*` label it is `repo-api`; an unmapped or uncloned one blocks the ticket. |
+| `repo-*` | You | Selects the repository from `$RepoMap`. Without one, `$DefaultRepoLabel` is used; an unmapped label or a missing clone blocks the ticket. |
 | `model-opus`, `model-sonnet` | You | Overrides `ANTHROPIC_MODEL` for this ticket. With both, the default is used. |
-| `blocked-by-KAN-<n>` | You | Not picked until `KAN-<n>` is in a done status. |
+| `blocked-by-<KEY>-<n>` | You | Not picked until ticket `<KEY>-<n>` is in a done status. `<KEY>` is the project key, as in `blocked-by-ABC-12`. |
 | `epic:<name>` | You | Milestone-branch flow into `epic/<name>` (see *Limits of the protection*). |
+
+## Variables in config.ps1
+
+`config.ps1` lives in `~/.claude-worker` and starts as a copy of `config.ps1.example`. It is a PowerShell file that
+`run.ps1` loads and checks at the start of every run.
+
+| Variable | Meaning |
+|---|---|
+| `$WorkerProjectKey` | Jira project key, such as `ABC`: a capital letter, then capital letters, digits or `_`. Used in every Jira search, in the prompt, and in the branch (`feat/ABC-<n>-*`) and `blocked-by-ABC-<n>` patterns. |
+| `$RepoMap` | Ticket label -> path of the clone on this machine. At least one entry; labels start with `repo-`. |
+| `$DefaultRepoLabel` | Label used for a ticket without a `repo-*` label. Must be in `$RepoMap`. |
+| `$RequiredWorkflows` | Label -> name of the `pull_request` workflow that must be green before a merge. One entry for every label in `$RepoMap`. |
+| `$JiraTransition` | Jira transition ids for exactly `Backlog`, `InProgress`, `InReview`, `Blocked` and `Done`. Empty in the template, so an unedited copy is refused. |
+| `$WorkerIgnoredDirt` | Optional. Untracked files that live in the clones on purpose and do not count as a dirty tree. |
+
+Without the file the run logs `CONFIG_MISSING`; if a rule above is broken or the file cannot be loaded, it logs
+`CONFIG_INVALID` with the reason. Both exit 1 before any Jira, `gh` or `git` call, so no ticket is touched.
+
+Not configurable there: the base branch `dev`, the paths the merge gate parks (`Get-PrContentBlockers` in
+`worker-flow.ps1`), the build commands named in `dispatcher-prompt.md` and in the conflict prompt
+(`Get-ConflictPrompt`), and the LaunchAgent label (`install.sh` and the template in `launchd/`).
 
 ## Variables in env.ps1
 
@@ -271,16 +305,17 @@ tools are installed elsewhere.
 | File | Purpose |
 |---|---|
 | `run.ps1` | The worker (one run = at most one new ticket). |
-| `worker-lib.ps1` | Helpers: bounded child processes, timeout, model, usage limit, merge-gate state, lock, log rotation. |
+| `worker-lib.ps1` | Helpers: configuration check, project-key patterns, bounded child processes, timeout, model, usage limit, merge-gate state, lock, log rotation. |
 | `worker-flow.ps1` | Auth precheck, stale-run recovery, pending-PR detection, CI wait, conflict pass, merge gate, Jira transitions, headless run, clone restore. |
-| `dispatcher-prompt.md` | Rules and procedure handed to every headless run. |
+| `dispatcher-prompt.md` | Rules and procedure handed to every headless run. `{{PROJECT_KEY}}` is replaced with the configured key. |
 | `worker-mcp.json` | Empty MCP config used with `--strict-mcp-config`, so no user-level MCP servers load. |
 | `worker-settings.json` | Claude Code settings for worker runs: no commit trailer, no PR footer. |
+| `config.ps1.example` | Template for `~/.claude-worker/config.ps1` (project key, repositories, workflows, transition ids; the copy is never committed). |
 | `env.ps1.example` | Template for `~/.claude-worker/env.ps1` (Jira credentials, model, time limit; the copy is never committed). |
 | `run-hidden.vbs` | **Windows only.** Task Scheduler entry point that starts `run.ps1` without a console window. |
 | `worker-loop.sh` | **macOS only.** Runs `run.ps1` with 3 minutes between ticks for as long as the LaunchAgent is loaded. |
 | `launchd/com.mariusz.claude-jira-worker.plist.template` | **macOS only.** LaunchAgent template (`caffeinate` + `worker-loop.sh`), rendered by `install.sh`. |
-| `install.sh` | **macOS only.** Copies the worker to `~/.claude-worker`, renders the LaunchAgent, prints the `launchctl` commands. |
+| `install.sh` | **macOS only.** Copies the worker to `~/.claude-worker`, renders the LaunchAgent, reports a missing `config.ps1` or `env.ps1`, prints the `launchctl` commands. |
 
 ## Running on macOS
 
@@ -334,19 +369,21 @@ contains everything the worker has merged.
 
 Each run:
 
-1. **Prechecks.** File lock, log rotation, usage pause, `docker info` (`DOCKER_UNAVAILABLE`), then
+1. **Prechecks.** File lock, log rotation, `config.ps1` (`CONFIG_MISSING` or `CONFIG_INVALID`, exit 1, nothing
+   else is called), usage pause, `docker info` (`DOCKER_UNAVAILABLE`), then
    `GET /rest/api/3/myself`: a 401 logs `JIRA_AUTH_FAILED` and exits 1 (an anonymous search would
    otherwise come back empty and look like an empty queue). The open PRs into `dev` authored by the gh
-   account with head `feat/KAN-<n>-*` are listed for every mapped repo; if gh fails, the run stops.
-2. **Stale recovery.** A KAN ticket `In Progress` + `claude-todo` with no open worker PR was left by an
+   account with head `feat/<KEY>-<n>-*` are listed for every mapped repo; if gh fails, the run stops.
+2. **Stale recovery.** A project ticket `In Progress` + `claude-todo` with no open worker PR was left by an
    interrupted run (the lock proves no other run is alive): it goes back to Backlog, `RECOVERED_STALE`
    is logged, and the recovery counts toward the no-progress guard (3 in a row -> `claude-blocked`).
 3. **Unfinished PR first.** An open worker PR whose run was cut off before the merge step is handled now
    (step 6). Parked PRs (`claude-done` + In Review), blocked and question tickets, closed tickets and
    tickets back in Backlog are not "unfinished". If the PR ends up parked, the run goes on to step 4.
-4. **Fresh dev.** The next `claude-todo` ticket whose `blocked-by-KAN-<n>` blockers are all done is
+4. **Fresh dev.** The next `claude-todo` ticket whose `blocked-by-<KEY>-<n>` blockers are all done is
    selected; with a clean tree the repo does `git fetch`, `git checkout dev`, `git pull --ff-only`
-   (`DEV_SYNC_FAILED` leaves Jira untouched).
+   (`DEV_SYNC_FAILED` leaves Jira untouched). If the prompt file still holds an unknown `{{TOKEN}}`, the run logs
+   `PROMPT_INVALID` and exits 1 without starting Claude; Jira stays untouched.
 5. **Implementation.** Claude implements, opens the PR into `dev` and posts the Jira comment. It does
    **not** transition the ticket or touch labels afterwards, and may not run `gh pr merge`. Its final
    reply reports `LOCAL_TESTS` and `API_CONTRACT`.
@@ -354,9 +391,8 @@ Each run:
    - `CONFLICTING` with `dev` -> ONE headless pass merges `origin/dev` into the feature branch, keeping
      both sides, with the full test gate. Claude may not push; the script verifies the result and does a
      normal push. Still conflicting, or the pass failed -> `claude-blocked` + Blocked.
-   - Checks are polled for up to 30 min. Required workflow per repo: `PR Build & Unit Tests` (api),
-     `PR Build & Test` (client, lustworld). Any failed or cancelled check -> `claude-blocked`, Blocked,
-     comment with the run URL. Timeout -> retried next run; 3 in a row -> `claude-blocked`.
+   - Checks are polled for up to 30 min. The repository's workflow from `$RequiredWorkflows` must have
+     reported. Any failed or cancelled check -> `claude-blocked`, Blocked, comment with the run URL. Timeout -> retried next run; 3 in a row -> `claude-blocked`.
    - The **merge gate** (below) decides between merging, parking and blocking.
    - A merge is `gh pr merge --merge --match-head-commit <sha>`; the remote feature branch is deleted,
      the ticket goes to Done, `claude-todo` -> `claude-done`.
@@ -408,14 +444,16 @@ The path rules describe the repositories this worker is used on; adjust them in
 
 | Test file | Runs on | What it covers |
 |---|---|---|
+| `tests/Test-Config.ps1` | Windows, macOS | `config.ps1` rules, project-key patterns, prompt token, the template, no project-specific literals in the worker. On macOS also `install.sh` in a temporary HOME. |
 | `tests/Test-SequentialMerge.ps1` | Windows, macOS | The merge flow, with mocked `gh`, Jira, `git` and `claude`. |
-| `tests/Test-Unattended.ps1` | Windows (helpers), macOS and Linux (all) | Timeout, usage limit, model, parking. On macOS and Linux it also runs the real `run.ps1` in a temporary HOME against real temporary git repos, with a fake `claude` and mocked Jira and `gh`. |
+| `tests/Test-Unattended.ps1` | Windows (helpers), macOS and Linux (all) | Timeout, usage limit, model, parking, missing or invalid configuration, another project key. On macOS and Linux it also runs the real `run.ps1` in a temporary HOME against real temporary git repos, with a fake `claude` and mocked Jira and `gh`. |
 | `tests/Test-DependencyGate.ps1` | Windows, macOS | `blocked-by` gate and the Docker preflight. |
 | `tests/Test-PromptDelivery.ps1` | Windows (skips elsewhere) | The prompt reaches a child process intact. |
 
 macOS:
 
 ```bash
+pwsh -NoProfile -File tests/Test-Config.ps1
 pwsh -NoProfile -File tests/Test-SequentialMerge.ps1
 pwsh -NoProfile -File tests/Test-Unattended.ps1
 pwsh -NoProfile -File tests/Test-DependencyGate.ps1
@@ -424,6 +462,7 @@ pwsh -NoProfile -File tests/Test-DependencyGate.ps1
 Windows:
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Config.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-SequentialMerge.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Unattended.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-DependencyGate.ps1
