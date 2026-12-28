@@ -2,14 +2,15 @@
 # The built prompt is delivered to a tiny compiled receiver (standing in for claude.exe) that reports
 # the length / SHA-256 of what it got. The OLD delivery (argv) must fail; the NEW one (stdin) must pass.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-PromptDelivery.ps1
-# Windows-only: it tests Windows argv parsing (CommandLineToArgvW) and compiles its receiver with
-# Add-Type -OutputType ConsoleApplication, which PowerShell 7+ does not support. Skipped elsewhere.
+#   pwsh -NoProfile -File tests\Test-PromptDelivery.ps1
+# Windows-only: it tests Windows argv parsing (CommandLineToArgvW) and compiles its receiver with the C#
+# compiler of the .NET Framework. Skipped elsewhere.
 # Exit code 0 only if old-fails AND new-passes AND the no-progress counter behaves.
 # ASCII-only on purpose (PS 5.1 reads BOM-less .ps1 as ANSI): non-ASCII test chars are built from code points.
 
 $ErrorActionPreference = 'Stop'
 if (-not (($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows)) {
-    Write-Host "SKIPPED: Test-PromptDelivery.ps1 is Windows-only (Windows argv parsing + Add-Type ConsoleApplication); nothing to test on this OS."
+    Write-Host "SKIPPED: Test-PromptDelivery.ps1 is Windows-only (Windows argv parsing, receiver compiled with the .NET Framework); nothing to test on this OS."
     exit 0
 }
 $root = Split-Path $PSScriptRoot -Parent
@@ -31,7 +32,7 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ("cjw-test-" + [guid]::NewGuid().To
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
     $recv = Join-Path $work 'recv.exe'
-    Add-Type -OutputType ConsoleApplication -OutputAssembly $recv -TypeDefinition @'
+    $source = @'
 using System; using System.IO; using System.Text; using System.Security.Cryptography;
 public static class Recv {
     public static int Main(string[] args) {
@@ -52,6 +53,14 @@ public static class Recv {
     }
 }
 '@
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -OutputType ConsoleApplication -OutputAssembly $recv -TypeDefinition $source }
+    else {
+        # PowerShell 7 cannot build an .exe with Add-Type; use the C# compiler that ships with Windows.
+        $cs = Join-Path $work 'recv.cs'
+        [IO.File]::WriteAllText($cs, $source, $WorkerUtf8)
+        $built = & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$recv" $cs 2>&1 | Out-String
+        if (-not (Test-Path $recv)) { throw "receiver not compiled: $built" }
+    }
     function Parse([string]$line) {
         $h = @{}; foreach ($kv in $line.Split('|')) { $i = $kv.IndexOf('='); $h[$kv.Substring(0, $i)] = $kv.Substring($i + 1) }; return $h
     }
@@ -68,8 +77,9 @@ public static class Recv {
         $PSVersionTable.PSVersion, $prompt.Length, ($prompt.ToCharArray() | Where-Object { $_ -eq '"' }).Count,
         $prompt.Contains($EmDash), $prompt.Contains($PlL), $OutputEncoding.WebName)
 
-    # 1. OLD: prompt as an argv parameter (what `claude -p $prompt` did)
-    $r = Parse (& $recv $prompt)
+    # 1. OLD: prompt as an argv parameter (what `claude -p $prompt` did). Legacy = how PowerShell up to 7.2
+    #    builds the command line; 5.1 knows no other way and ignores the variable.
+    $r = Parse (& { $PSNativeCommandArgumentPassing = 'Legacy'; & $recv $prompt })
     $oldArgvOk = ($r.len -eq "$($prompt.Length)") -and ($r.sha -eq $want)
     Write-Host "OLD argv   -> received $($r.len)/$($prompt.Length) chars, argc=$($r.argc), ends with: ...$($r.tail)"
 

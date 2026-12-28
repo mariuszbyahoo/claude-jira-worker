@@ -318,7 +318,9 @@ $r = Invoke-Worker
 $s = State
 $k1 = $s.tickets['KAN-1']
 Check 'e2e timeout: exit 0 and logged' ($r.Code -eq 0 -and (Summary) -match 'KAN-1 FAILED .*timeout after 0.1 min') "$($r.Code) $(Summary)"
-Check 'e2e timeout: claude and its child are dead' (-not (Alive ([int](Lines 'claude.pid')[0])) -and -not (Alive ([int](Lines 'child.pid')[0])))
+# @(): a one-line file comes back as a string, and [0] of a string is its first character, not the pid
+$pidClaude = [int]@(Lines 'claude.pid')[0]; $pidChild = [int]@(Lines 'child.pid')[0]
+Check 'e2e timeout: claude and its child are dead' ($pidClaude -gt 0 -and $pidChild -gt 0 -and -not (Alive $pidClaude) -and -not (Alive $pidChild)) "claude=$pidClaude child=$pidChild"
 Check 'e2e timeout: ticket claude-blocked, status Blocked' ($k1.labels -contains 'claude-blocked' -and $k1.labels -notcontains 'claude-todo' -and $k1.status -eq 'Blocked') "$($k1.labels) $($k1.status)"
 Check 'e2e timeout: comment says why' (@($s.comments | Where-Object { $_ -match 'KAN-1 .*exceeded the 0.1 min limit' }).Count -eq 1) ($s.comments -join ' | ')
 $patches = @(Get-ChildItem $logs -Filter 'saved-*-KAN-1.patch')
