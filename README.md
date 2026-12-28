@@ -1,5 +1,7 @@
 # claude-jira-worker
 
+[![Tests](https://github.com/mariuszbyahoo/claude-jira-worker/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/mariuszbyahoo/claude-jira-worker/actions/workflows/tests.yml)
+
 An unattended worker for developers with a Jira backlog: it takes labelled tickets one at a time, has Claude
 Code implement them, and merges each pull request into `dev` only if a deterministic PowerShell gate allows it.
 
@@ -442,12 +444,15 @@ The path rules describe the repositories this worker is used on; adjust them in
 
 ## Tests
 
+CI runs the suites on every push to `master` and every pull request: macOS, Linux and Windows with `pwsh` 7, and
+Windows with Windows PowerShell 5.1.
+
 | Test file | Runs on | What it covers |
 |---|---|---|
-| `tests/Test-Config.ps1` | Windows, macOS | `config.ps1` rules, project-key patterns, prompt token, the template, no project-specific literals in the worker. On macOS also `install.sh` in a temporary HOME. |
-| `tests/Test-SequentialMerge.ps1` | Windows, macOS | The merge flow, with mocked `gh`, Jira, `git` and `claude`. |
+| `tests/Test-Config.ps1` | Windows, macOS, Linux | `config.ps1` rules, project-key patterns, prompt token, the template, no project-specific literals in the worker. On macOS also `install.sh` in a temporary HOME. |
+| `tests/Test-SequentialMerge.ps1` | Windows, macOS, Linux | The merge flow, with mocked `gh`, Jira, `git` and `claude`. |
 | `tests/Test-Unattended.ps1` | Windows (helpers), macOS and Linux (all) | Timeout, usage limit, model, parking, missing or invalid configuration, another project key. On macOS and Linux it also runs the real `run.ps1` in a temporary HOME against real temporary git repos, with a fake `claude` and mocked Jira and `gh`. |
-| `tests/Test-DependencyGate.ps1` | Windows, macOS | `blocked-by` gate and the Docker preflight. |
+| `tests/Test-DependencyGate.ps1` | Windows, macOS, Linux | `blocked-by` gate and the Docker preflight. |
 | `tests/Test-PromptDelivery.ps1` | Windows (skips elsewhere) | The prompt reaches a child process intact. |
 
 macOS:
