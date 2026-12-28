@@ -1,0 +1,72 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS / pwsh, os: macos-latest, shell: pwsh }
+          - { name: Linux / pwsh, os: ubuntu-latest, shell: pwsh }
+          - { name: Windows / pwsh, os: windows-latest, shell: pwsh }
+          - { name: Windows / PowerShell 5.1, os: windows-latest, shell: powershell }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: PowerShell version
+        run: |
+          "PowerShell $($PSVersionTable.PSVersion) $($PSVersionTable.PSEdition)"
+          git --version
+
+      # Each suite ends with an exit code; the explicit exit passes it on in both shells.
+      # A failed suite does not stop the next ones, so one run shows every failure.
+      - name: Test-Config
+        if: ${{ !cancelled() }}
+        run: |
+          ./tests/Test-Config.ps1
+          exit $LASTEXITCODE
+
+      - name: Test-SequentialMerge
+        if: ${{ !cancelled() }}
+        run: |
+          ./tests/Test-SequentialMerge.ps1
+          exit $LASTEXITCODE
+
+      - name: Test-Unattended
+        if: ${{ !cancelled() }}
+        run: |
+          ./tests/Test-Unattended.ps1
+          exit $LASTEXITCODE
+
+      - name: Test-DependencyGate
+        if: ${{ !cancelled() }}
+        run: |
+          ./tests/Test-DependencyGate.ps1
+          exit $LASTEXITCODE
+
+      - name: Test-PromptDelivery
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: |
+          ./tests/Test-PromptDelivery.ps1
+          exit $LASTEXITCODE
