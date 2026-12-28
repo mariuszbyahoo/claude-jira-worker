@@ -164,7 +164,7 @@ function Get-WorkerOpenPrs {
         if (-not $slug) { throw "cannot read the GitHub remote of $path" }
         $r = Invoke-Gh pr list -R $slug --base dev --state open --author '@me' --limit 100 --json 'number,url,headRefName,headRefOid'
         if ($r.Code -ne 0) { throw "gh pr list -R $slug failed: $($r.Err)" }
-        foreach ($p in @($r.Out | ConvertFrom-Json)) {
+        foreach ($p in @(ConvertFrom-JsonList $r.Out)) {
             if ($p.headRefName -cmatch $head) {
                 $prs += [pscustomobject]@{
                     IssueKey = $Matches[1]; Number = [int]$p.number; Url = $p.url; HeadRefName = $p.headRefName
@@ -267,7 +267,7 @@ function Wait-PrChecks($Pr) {
     while ($true) {
         $r = Invoke-Gh pr checks $Pr.Number -R $Pr.Repo --json 'name,state,bucket,link,workflow'
         $checks = @()
-        if ($r.Out) { try { $checks = @($r.Out | ConvertFrom-Json) } catch { $checks = @() } }
+        if ($r.Out) { try { $checks = @(ConvertFrom-JsonList $r.Out) } catch { $checks = @() } }
         if ($r.Code -ne 0 -and $r.Code -ne 8 -and -not $checks.Count -and $r.Err -notmatch 'no checks reported') {
             throw "gh pr checks #$($Pr.Number) failed: $($r.Err)"
         }

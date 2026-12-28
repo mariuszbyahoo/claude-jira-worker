@@ -48,6 +48,8 @@ $l = Get-UsageLimit -ResultEvent (Ev $seenText) -RateLimit $null -Now $now
 Check 'limit: no event -> reset time read from the message (5pm Warsaw = 16:00Z)' ($l.Until -eq [DateTimeOffset]::Parse('2026-12-08T16:00:00Z')) "$($l.Until)"
 $l = Get-UsageLimit -ResultEvent (Ev "You've hit your weekly limit, resets Dec 10, 9am (Europe/Warsaw)") -Now $now
 Check 'limit: dated reset in the message' ($l.Until -eq [DateTimeOffset]::Parse('2026-12-10T08:00:00Z')) "$($l.Until)"
+$l = Get-UsageLimit -ResultEvent (Ev "You've hit your 5-hour limit, resets 5pm (Nowhere/Nothing)") -Now $now
+Check 'limit: unknown time zone in the message -> 60 minutes' ($l.Until -eq $now.AddMinutes(60)) "$($l.Until)"
 $l = Get-UsageLimit -ResultEvent (Ev "Claude AI usage limit reached|$($now.AddHours(2).ToUnixTimeSeconds())") -Now $now
 Check 'limit: epoch in the message' ($l.Until -eq $now.AddHours(2)) "$($l.Until)"
 $l = Get-UsageLimit -ResultEvent (Ev "You've hit your usage limit") -Now $now

@@ -149,6 +149,16 @@ $script:MyselfMode = '500'
 $a = Test-JiraAuth
 Check 'auth: /myself 500 -> error (not auth, not empty queue)' ($a -like 'error:*') $a
 
+# ================================================================ 1b. JSON arrays (PS 5.1 hands an array over as one object)
+foreach ($case in @(@('[]', 0), @('[{"a":1}]', 1), @('[{"a":1},{"a":2}]', 2))) {
+    $list = @(try { ConvertFrom-JsonList $case[0] } catch { "THREW: $($_.Exception.Message)" })
+    Check "json list: $($case[0]) -> $($case[1]) element(s)" ($list.Count -eq $case[1] -and @($list | Where-Object { $_ -is [array] -or $_ -is [string] }).Count -eq 0) "$list"
+}
+Reset-All
+$script:ChecksJson = '[{"name":"unit","bucket":"pass","link":"https://gh/run/1","workflow":"PR Build & Unit Tests"},{"name":"lint","bucket":"fail","link":"https://gh/run/2","workflow":"Lint"}]'
+$v = Wait-PrChecks (New-Pr)
+Check 'checks: of several, only the failing one is named' ($v.Verdict -eq 'red' -and $v.Link -eq 'https://gh/run/2' -and $v.Name -eq 'Lint / lint') "$($v.Verdict) $($v.Name) $($v.Link)"
+
 # ================================================================ 2. picks unmerged PR first
 Reset-All
 New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'repo/.git') | Out-Null

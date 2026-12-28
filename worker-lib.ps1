@@ -83,6 +83,13 @@ function Get-IssueKeyPattern {
     return [regex]::Escape($WorkerProjectKey) + '-\d+'
 }
 
+# The elements of a JSON array, one by one. PowerShell 5.1 emits the whole array as one object, so
+# @($json | ConvertFrom-Json) would hold a single element there.
+function ConvertFrom-JsonList([string]$Json) {
+    $value = $Json | ConvertFrom-Json
+    foreach ($item in $value) { $item }
+}
+
 # Per-issue count of consecutive runs that left the issue untouched (still Backlog + claude-todo).
 # State is a small JSON object { "ABC-1": 2, ... }. -NoProgress:$false removes the key (reset).
 # Returns the issue's count after the update.
@@ -227,6 +234,23 @@ function Get-TicketModel {
 # ---------------------------------------------------------------------------------------------------
 # Plan usage limit
 
+# Time zone for an IANA name such as Europe/Warsaw. .NET Framework (PowerShell 5.1) only knows the Windows
+# names, so there the ICU library of Windows translates it first. Throws for an unknown zone.
+function Get-TimeZoneByName([string]$Name) {
+    try { return [TimeZoneInfo]::FindSystemTimeZoneById($Name) }
+    catch { if ($PSVersionTable.PSEdition -ne 'Desktop') { throw } }
+    if (-not ('ClaudeJiraWorker.Icu' -as [type])) {
+        Add-Type -Namespace ClaudeJiraWorker -Name Icu -MemberDefinition @'
+[DllImport("icu.dll", CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
+public static extern int ucal_getWindowsTimeZoneID(string id, int len, System.Text.StringBuilder winId, int capacity, out int status);
+'@
+    }
+    $winId = New-Object System.Text.StringBuilder 128
+    $status = 0
+    $null = [ClaudeJiraWorker.Icu]::ucal_getWindowsTimeZoneID($Name, $Name.Length, $winId, $winId.Capacity, [ref]$status)
+    return [TimeZoneInfo]::FindSystemTimeZoneById($winId.ToString())
+}
+
 # "resets 5pm (Europe/Warsaw)" or "resets Dec 29, 5pm (Europe/Warsaw)" -> DateTimeOffset, else $null.
 function Get-ResetTimeFromText {
     param([string]$Text, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
@@ -234,7 +258,7 @@ function Get-ResetTimeFromText {
     if ($Text -notmatch $rx) { return $null }
     $g = $Matches
     try {
-        $tz = [TimeZoneInfo]::FindSystemTimeZoneById($g['tz'])
+        $tz = Get-TimeZoneByName $g['tz']
         $hour = [int]$g['h'] % 12
         if ($g['ap'] -eq 'pm') { $hour += 12 }
         $today = [TimeZoneInfo]::ConvertTime($Now, $tz)
